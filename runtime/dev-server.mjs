@@ -27,6 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { splitSqlStatements } from './sql-statements.mjs';
+import { downloadOnlyHeaders, isInlineMediaType } from './content-type.js';
 import { isForwardableHeader, BLOCKED_RESPONSE_HEADERS } from './dispatch-header-policy.mjs';
 import { extractToolsWithWarnings } from './mcp-tools.mjs';
 import { safeR2Key, vibeR2Prefix } from './r2-keys.js';
@@ -283,7 +284,9 @@ export function buildMfOptions(devDir, manifest, secrets, port, plan = 'unknown'
       { type: 'ESModule', path: join(devDir, 'worker.js') },
     ],
     compatibilityDate: '2026-04-21', // pin to cf-api.ts
-    compatibilityFlags: ['nodejs_compat'],
+    // As cf-api.ts: disallow_importable_env keeps bindings out of process.env and
+    // `cloudflare:workers`, so .dev.vars reaches author code only through VIBE_SECRETS.
+    compatibilityFlags: ['nodejs_compat', 'disallow_importable_env'],
     // Dispatch is in-process (mf.dispatchFetch); Miniflare's own server is unused.
     // Bind loopback on a random free port so it never collides with our http port.
     host: '127.0.0.1',
@@ -438,14 +441,15 @@ function ignoreRegex(pattern) {
 }
 
 export function createVibeIgnore(root) {
-  let source, rules = [];
-  return (file) => {
-    const path = relative(root, resolve(root, file)).split('\\').join('/');
+  let source, rules = [], realRoot;
+  const ignoredBelow = (base, file) => {
+    const path = relative(base, file).split('\\').join('/');
     if (!path || path === '..' || path.startsWith('../')) return false;
     // Mandatory local-only exclusions cannot be re-included.
-    if (/^(dist|\.vibe-coded)\/|(^|\/)(node_modules|\.git)\//.test(path)
-      || /(^|\/)(\.git|\.vibeignore|\.vibe-coded\.json(\.[^/]*)?|\.DS_Store|\.gitignore|\.env[^/]*|\.dev\.vars|[^/]*\.(map|sql)|\.aider[^/]*)(\/|$)/.test(path)
-      || /(^|\/)(\.claude|\.cursor|\.codex|\.agents|\.gemini|\.windsurf|\.continue|\.aider|\.vscode|\.idea|\.zed)(\/|$)/.test(path)
+    // In any letter case: a case-insensitive disk stores and opens .DEV.VARS as .dev.vars.
+    if (/^(dist|\.vibe-coded)\/|(^|\/)(node_modules|\.git)\//i.test(path)
+      || /(^|\/)(\.git|\.vibeignore|\.vibe-coded\.json(\.[^/]*)?|\.DS_Store|\.gitignore|\.env[^/]*|\.dev\.vars|[^/]*\.(map|sql)|\.aider[^/]*)(\/|$)/i.test(path)
+      || /(^|\/)(\.claude|\.cursor|\.codex|\.agents|\.gemini|\.windsurf|\.continue|\.aider|\.vscode|\.idea|\.zed)(\/|$)/i.test(path)
       || /^(AGENTS|CLAUDE|GEMINI|MODEL|[^/]*-MODEL|OBSERVATIONS|SPEC|TODO|NOTES|README)\.md$/i.test(path)) return true;
     const ignoreFile = join(root, '.vibeignore');
     const content = existsSync(ignoreFile) ? readFileSync(ignoreFile, 'utf8') : null;
@@ -458,6 +462,21 @@ export function createVibeIgnore(root) {
     let ignored = false;
     for (const rule of rules) if (rule.regex.test(path)) ignored = !rule.negated;
     return ignored;
+  };
+  // A case-insensitive disk (macOS, Windows) opens .dev.vars for /.dev.var\u017f,
+  // and a symlink opens its target, so the name as stored is checked as well as
+  // the name asked for.
+  return (file) => {
+    const absolute = resolve(root, file);
+    if (ignoredBelow(root, absolute)) return true;
+    let real;
+    try {
+      real = realpathSync.native(absolute);
+      realRoot ??= realpathSync.native(root);
+    } catch {
+      return false;
+    }
+    return real !== absolute && ignoredBelow(realRoot, real);
   };
 }
 
@@ -503,7 +522,6 @@ async function serveR2File(req, pathname, res, mf, manifest) {
     return;
   }
   const contentType = object.httpMetadata?.contentType || getContentType(pathname);
-  const type = contentType.split(';')[0].trim().toLowerCase();
   const headers = {
     'Content-Type': contentType,
     'Content-Security-Policy': 'sandbox',
@@ -512,13 +530,8 @@ async function serveR2File(req, pathname, res, mf, manifest) {
     'Cache-Control': 'no-store',
   };
   if (object.httpMetadata?.contentEncoding) headers['Content-Encoding'] = object.httpMetadata.contentEncoding;
-  if (!/^(image\/(?!svg)|video\/|audio\/|font\/|application\/pdf$|text\/plain$)/.test(type)) {
-    headers['Content-Disposition'] = 'attachment';
-    if (['text/html', 'image/svg+xml', 'application/xhtml+xml', 'text/xml', 'application/xml', 'text/xsl'].includes(type) || type.endsWith('+xml')) {
-      headers['Content-Type'] = 'text/plain';
-      const filename = (pathname.split('/').pop() || 'download').replace(/["\\\r\n]/g, '_');
-      headers['Content-Disposition'] = `attachment; filename="${filename}"`;
-    }
+  if (!isInlineMediaType(contentType)) {
+    Object.assign(headers, { 'Content-Disposition': 'attachment' }, downloadOnlyHeaders(contentType, pathname));
   }
   res.writeHead(200, headers);
   res.end(req.method === 'HEAD' ? undefined : Buffer.from(await object.arrayBuffer()));

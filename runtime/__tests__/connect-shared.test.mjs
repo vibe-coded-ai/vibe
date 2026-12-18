@@ -43,6 +43,8 @@ function setup() {
     'if [ "$2" = get ]; then echo "Status: ✔ Connected"; fi',
   ].join('\n'), { mode: 0o755 });
   const run = (args, { body, code = '200', delBody = '', delCode = '200' } = {}) => {
+    // These cases cover the token path; the OAuth path is tested in vibe-cli.test.js.
+    if (args[0] === 'connect' && !args.includes('--oauth')) args = ['connect', '--token', ...args.slice(1)];
     const result = spawnSync('bash', [VIBE_BIN, ...args], {
       cwd: work,
       encoding: 'utf8',

@@ -3,9 +3,12 @@
 // (src/services/dispatch-headers.ts, src/services/worker-dispatch.ts) and `vibe dev`
 // (skills/vibe-coded-ai/runtime/dispatch-header-policy.mjs, a byte-identical
 // copy checked by scripts/build/verify-skill-runtime-sync.mjs). Default deny: a
-// header is forwarded only if it is not blocked and is on an allowlist.
-// The exported lists are frozen and the Sets the decision reads are
-// module-private, so no importer can change the policy at runtime.
+// header is forwarded only if it is on an allowlist (the allowed names, the
+// webhook signature names or the X-Webhook- prefix). The blocked lists name
+// headers that must never be forwarded; dispatch-headers.test.js holds them
+// disjoint from the allowlist. The exported lists are frozen and the Sets the
+// decision reads are module-private, so no importer can change the policy at
+// runtime.
 
 /** Headers explicitly allowed to forward to user workers. */
 export const ALLOWED_HEADERS = Object.freeze([
@@ -69,11 +72,11 @@ export const WEBHOOK_SIGNATURE_HEADERS = Object.freeze([
 /**
  * App-defined webhook headers (e.g. `X-Webhook-Token` holding a shared secret
  * the vibe stores with `vibe secrets`). No platform header uses this prefix;
- * dispatch-headers.test.js (INV-B1-6) locks that.
+ * dispatch-headers.test.js locks that.
  */
 export const WEBHOOK_HEADER_PREFIX = 'x-webhook-';
 
-/** Headers never forwarded under any circumstances. */
+/** Headers never forwarded: none of them is on the allowlist. */
 export const BLOCKED_HEADERS = Object.freeze([
     'cookie',
     'authorization',
@@ -83,19 +86,19 @@ export const BLOCKED_HEADERS = Object.freeze([
 ]);
 
 /**
- * Response headers never passed from a vibe's worker to the browser. Vibe
- * hosts share the registrable domain vibe-coded.ai with the platform: a
- * worker's Set-Cookie could set, replace or clear a cookie for
- * Domain=.vibe-coded.ai (the platform session included), and Clear-Site-Data
- * "cookies" clears every cookie of that domain. The Cookie request header
- * never reaches a worker, so a worker cannot read back a cookie it sets.
+ * Response headers never passed from a vibe's worker to the browser. A
+ * worker's Set-Cookie could replace the cookies the platform keeps on its host
+ * (the vibe session and the sign-in state) or set one for the registrable
+ * domain every other vibe host shares, and Clear-Site-Data "cookies" clears
+ * every cookie of that domain. The Cookie request header never reaches a
+ * worker, so a worker cannot read back a cookie it sets.
  */
 export const BLOCKED_RESPONSE_HEADERS = Object.freeze([
     'set-cookie',
     'clear-site-data',
 ]);
 
-/** Prefixes for headers that are always dropped. */
+/** Prefixes of headers never forwarded: no allowlisted name starts with one. */
 export const BLOCKED_PREFIXES = Object.freeze([
     'cf-access-',    // Cloudflare Access headers
     'x-internal-',   // Internal platform headers
@@ -105,7 +108,6 @@ export const BLOCKED_PREFIXES = Object.freeze([
 
 const allowed = new Set(ALLOWED_HEADERS);
 const webhookSignatures = new Set(WEBHOOK_SIGNATURE_HEADERS);
-const blocked = new Set(BLOCKED_HEADERS);
 
 /**
  * Whether a client-sent request header may be forwarded to a vibe's worker.
@@ -114,8 +116,6 @@ const blocked = new Set(BLOCKED_HEADERS);
  */
 export function isForwardableHeader(name) {
     const lowerName = name.toLowerCase();
-    if (blocked.has(lowerName)) return false;
-    if (BLOCKED_PREFIXES.some((prefix) => lowerName.startsWith(prefix))) return false;
     return allowed.has(lowerName)
         || webhookSignatures.has(lowerName)
         || lowerName.startsWith(WEBHOOK_HEADER_PREFIX);

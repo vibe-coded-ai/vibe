@@ -34,7 +34,9 @@ VIBE_COMMAND_LINE="vibe$VIBE_COMMAND_LINE"
 # cannot move the cursor, rewrite a line, retitle the terminal or set the
 # clipboard. clean keeps newlines and tabs; clean_line replaces them too, for
 # text shown inside one line. Both walk the code points once: gsub is
-# quadratic in the number of matches.
+# quadratic in the number of matches. A body or rows the user may redirect
+# (_clean_on_terminal) keep their bytes in a pipe; a path or message inside a
+# line of the CLI's own output is cleaned everywhere.
 CLEAN_JQ='def control_code: . < 32 or (. >= 127 and . < 160);
 def clean: tostring | explode | map(if . != 9 and . != 10 and control_code then 63 else . end) | implode;
 def clean_line: tostring | explode | map(if control_code then 63 else . end) | implode;'
@@ -42,6 +44,12 @@ def clean_line: tostring | explode | map(if control_code then 63 else . end) | i
 # Copies stdin to stdout through clean.
 _clean() {
   jq -Rsj "$CLEAN_JQ"' clean'
+}
+
+# Copies stdin to stdout, through clean when stdout is a terminal: text sent to
+# a pipe or a file keeps its bytes.
+_clean_on_terminal() {
+  if [ -t 1 ]; then _clean; else cat; fi
 }
 
 _load_creds() {
@@ -215,7 +223,7 @@ _api() {
   # never appears in argv and is not visible to other users via `ps`.
   result=$(curl -s -K - -D "$headers" -X "$method" "${API_URL}${path}" \
     -H "Content-Type: application/json" \
-    -H "User-Agent: vibe-cli/1.0" \
+    -H "User-Agent: vibe-cli/$CLI_VERSION" \
     "$@" \
     -w $'\n%{http_code}' \
     <<<"header = \"Authorization: Bearer ${TOKEN}\"") || curl_status=$?
@@ -280,7 +288,7 @@ _api() {
     # cap or a longer Retry-After is the caller's to report.
     if [ "${_API_RETRIED:-0}" = 0 ] && [ "${WAIT_FOR_BUILD_LIMIT:-0}" != 1 ] \
        && _rate_limit_wait_ok "$retry_after" && ! _is_build_limit_error "$body" 2>/dev/null; then
-      echo "Too many requests; retrying in $retry_after second$([ "$retry_after" = 1 ] || echo s)…" >&2
+      echo "Too many requests; retrying in $retry_after second$([ "$retry_after" = 1 ] || echo s)…" >&"${_API_RETRY_NOTICE_FD:-2}"
       sleep "$retry_after"
       _API_RETRIED=1 _api "$method" "$path" "$@"
       return
@@ -504,7 +512,7 @@ _sync_manifest_storage() {
 }
 
 _print_settings() {
-  jq '.vibe // . | {title, visibility, interactionPolicy} + (if .visibility == "private" then {interactionPolicyNote: "applies once the vibe is public or unlisted; while it is private, only you and people you invite can open it"} else {} end)'
+  jq '.vibe // . | {title, visibility, interactionPolicy} + (if .visibility == "private" then {interactionPolicyNote: "applies once the vibe is public or unlisted; while it is private, only you and people you invite can open it"} else {} end)' | _clean_on_terminal
 }
 
 # A host with no build answers 404 to everyone, owner included; the private
@@ -979,7 +987,7 @@ cmd_init() {
         local existing
         existing=$(_api GET "/api/v1/vibes/$USER_SLUG/$slug")
         echo "Slug '$slug' already exists. Fetching existing config..." >&2
-        echo "$existing" | jq '.vibe // . | {title, storageType, visibility, interactionPolicy}'
+        echo "$existing" | jq '.vibe // . | {title, storageType, visibility, interactionPolicy}' | _clean_on_terminal
         echo "To use it from this folder: vibe init $slug --adopt   (or pick a new slug)" >&2
         exit 2
       else
@@ -1095,7 +1103,7 @@ cmd_source() {
     for attempt in 1 2; do
       local curl_status=0
       http_status=$(curl -sS -K - -o "$out" -D "$hdrs" -w '%{http_code}' "${API_URL}${endpoint}/${encoded}" \
-        -H "User-Agent: vibe-cli/1.0" \
+        -H "User-Agent: vibe-cli/$CLI_VERSION" \
         <<<"header = \"Authorization: Bearer ${TOKEN}\"") || curl_status=$?
       if [ "$curl_status" -ne 0 ]; then
         rm -f "$out" "$hdrs"
@@ -1131,7 +1139,14 @@ cmd_source() {
       echo "Error: $result" >&2
       exit 1
     fi
-    cat "$out"
+    # On a terminal a text file goes through clean and a file holding a NUL
+    # byte is not printed; a file sent to a pipe or a file keeps its bytes.
+    local size; size=$(($(wc -c < "$out")))
+    if [ -t 1 ] && [ "$(tr -d '\000' < "$out" | wc -c)" -ne "$size" ]; then
+      echo "(binary file, $size bytes; redirect the output to a file to save it)" >&2
+    else
+      _clean_on_terminal < "$out"
+    fi
     rm -f "$out"
     return
   fi
@@ -1140,7 +1155,7 @@ cmd_source() {
     result=$(_api GET "${endpoint}${cursor:+?cursor=$cursor}")
     _check_success "$result" "Source listing"
     [ "$(printf '%s' "$result" | jq -r '.files | length')" = "0" ] || listed_any=1
-    printf '%s' "$result" | jq -r '.files[] | "\(.path)\t\(.size)\t\(.etag)"'
+    printf '%s' "$result" | jq -r "$CLEAN_JQ"' .files[] | "\(.path | clean_line)\t\(.size)\t\(.etag)"'
     [ "$(printf '%s' "$result" | jq -r '.truncated')" = "true" ] || break
     encoded=$(printf '%s' "$result" | jq -r '.cursor // empty')
     if [ -z "$encoded" ] || [ "$(printf '%s' "$encoded" | jq -sRr @uri)" = "$cursor" ]; then
@@ -1497,7 +1512,7 @@ cmd_preview() {
       );
     map(select((lockfile or root_excluded) | not))')
   echo "Uploaded $count files."
-  printf '%s' "$prune_paths" | jq -r '.[] | "Removed remote file: \(.)"'
+  printf '%s' "$prune_paths" | jq -r "$CLEAN_JQ"' .[] | "Removed remote file: \(clean_line)"'
   MUTATION_RESULT="$UPLOAD"
 
   # Source unchanged → the scheduler skips the build; nothing to wait for.
@@ -1535,8 +1550,19 @@ cmd_preview() {
       echo "Error: could not read the build status. Run 'vibe status' to check the build." >&2
       exit 1
     fi
-    IFS=$'\t' read -r BUILD_ID STATUS < <(echo "$BUILD" | jq -r '[(.builds[0].id // "" | tostring), (.builds[0].status // "pending")] | @tsv')
-    if [ -n "$PREV_BUILD_ID" ] && [ "$BUILD_ID" = "$PREV_BUILD_ID" ]; then
+    if ! printf '%s' "$BUILD" | jq -e '.success == true' >/dev/null 2>&1; then
+      local build_error
+      build_error=$(printf '%s' "$BUILD" | jq -r "$CLEAN_JQ"' .error // "unknown API error" | clean_line' 2>/dev/null) || build_error="invalid API response"
+      echo "Error: could not read the build status: $build_error. Run 'vibe status' to check the build." >&2
+      exit 1
+    fi
+    BUILD_ID=$(printf '%s' "$BUILD" | jq -r '.builds[0].id // empty')
+    STATUS=$(printf '%s' "$BUILD" | jq -r "$CLEAN_JQ"' .builds[0].status // "pending" | if . == "" then "pending" else . end | clean_line')
+    if [ -z "$BUILD_ID" ] && [ -n "$PREV_BUILD_ID" ]; then
+      echo "Error: this vibe's builds are gone (it was deleted or replaced while the build waited). Run 'vibe status' to check." >&2
+      exit 1
+    fi
+    if [ -z "$BUILD_ID" ] || [ "$BUILD_ID" = "$PREV_BUILD_ID" ]; then
       printf "  [%3ds] queued\n" "$elapsed"
       continue
     fi
@@ -1695,6 +1721,11 @@ cmd_publish() {
         _api_was_rate_limited "$build" && printf "  [%3ds] waiting (rate limited; retrying)\n" "$elapsed"
         continue
       fi
+      if ! printf '%s' "$build" | jq -e '.success == true' >/dev/null 2>&1; then
+        detail=$(printf '%s' "$build" | jq -r "$CLEAN_JQ"' .error // "unknown API error" | clean_line' 2>/dev/null) || detail="invalid API response"
+        echo "Error: could not read the publish status: $detail. Run 'vibe status' to check." >&2
+        exit 1
+      fi
       status=$(echo "$build" | jq -r '.build.status // empty' 2>/dev/null) || status=""
       waiting_reason=$(echo "$build" | jq -r "$CLEAN_JQ"' .build.waitingReason // empty | clean_line' 2>/dev/null) || waiting_reason=""
       printf "  [%3ds] %s%s\n" "$elapsed" "${status:-unknown}" "${waiting_reason:+ — $waiting_reason}"
@@ -1730,7 +1761,7 @@ cmd_publish() {
   production_host=$(_vibe_host production "$host_info")
 
   # Verify (200 = public, 401 = private/auth-required — both mean it's live)
-  HTTP=$(curl -s -o /dev/null -w "%{http_code}" -H "User-Agent: vibe-cli/1.0" \
+  HTTP=$(curl -s -o /dev/null -w "%{http_code}" -H "User-Agent: vibe-cli/$CLI_VERSION" \
     "https://${production_host}")
 
   local manage_url="$WEB_BASE/account?vibe=$VIBE_SLUG&panel=settings"
@@ -2071,7 +2102,7 @@ cmd_sql() {
     exit 1
   fi
   _check_success "$result" "SQL"
-  echo "$result" | jq -c 'if (.columns // []) | length > 0 then .columns, .rows[]? else empty end'
+  echo "$result" | jq -c 'if (.columns // []) | length > 0 then .columns, .rows[]? else empty end' | _clean_on_terminal
   echo "$result" | jq -r "$CLEAN_JQ"'
     def commas: tostring | split("") | reverse | join("") | gsub("(?<n>[0-9]{3})(?=[0-9])"; "\(.n),") | split("") | reverse | join("");
     (if .write then "\(.changes | commas) row(s) changed." else "\(.rowCount | commas) row(s)." end)
@@ -2202,7 +2233,7 @@ cmd_fetch() {
   local method_args=(-X "$method")
   [ "$method" = "HEAD" ] && method_args=(--head)
   http_status=$(curl -K - "${method_args[@]}" "${request_args[@]}" -D "$headers" -o "$out" -w '%{http_code}' "$url" \
-    -H "User-Agent: vibe-cli/1.0" \
+    -H "User-Agent: vibe-cli/$CLI_VERSION" \
     <<<"header = \"Authorization: Bearer ${TOKEN}\"") \
     || { rm -f "$out" "$headers"; echo "Error: request to $url failed" >&2; exit 1; }
   [ "$method" != "HEAD" ] || : > "$out"
@@ -2267,7 +2298,7 @@ cmd_fetch() {
   # printed; a body redirected to a file or a pipe keeps its bytes.
   case "$content_type" in
     ''|text/*|application/json|application/*+json|application/xml|application/*+xml|application/javascript)
-      if [ -t 1 ]; then _clean < "$out"; else cat "$out"; fi
+      _clean_on_terminal < "$out"
       [ -s "$out" ] && [ -n "$(tail -c 1 "$out")" ] && echo ;;
     *)
       if [ -t 1 ]; then echo "(binary body, $(($(wc -c < "$out"))) bytes; redirect the output to a file to save it)" >&2
@@ -2278,7 +2309,12 @@ cmd_fetch() {
 
 # vibe connect — give Claude Code a token that can only call this vibe's MCP
 # tools (not deploy, settings, or other vibes), and register the server.
+# With --oauth it registers the server with no token, and Claude Code signs in
+# through the browser the first time it uses it, so no credential passes on
+# the claude command line. CONNECT_AUTH_DEFAULT is the mode without either
+# flag: token or oauth.
 CONNECTIONS="$HOME/.vibe-coded/connections.json"
+CONNECT_AUTH_DEFAULT="oauth"
 
 _connection_get() {  # <key> <field>
   [ -f "$CONNECTIONS" ] || return 0
@@ -2291,13 +2327,10 @@ _connection_jtis() {  # <key> — includes tokens minted by --print
 }
 
 _connection_set() {  # <key> <json-object|null>
-  local cur tmp
+  local cur
   cur=$(cat "$CONNECTIONS" 2>/dev/null || echo '{}')
   echo "$cur" | jq -e 'type == "object"' >/dev/null 2>&1 || cur='{}'
-  tmp=$(mktemp "${CONNECTIONS}.XXXXXX")
-  chmod 600 "$tmp"
-  echo "$cur" | jq --arg k "$1" --argjson v "$2" 'if $v == null then del(.[$k]) else .[$k] = $v end' > "$tmp"
-  mv "$tmp" "$CONNECTIONS"
+  _write_private "$CONNECTIONS" jq --arg k "$1" --argjson v "$2" 'if $v == null then del(.[$k]) else .[$k] = $v end' <<<"$cur"
 }
 
 _revoke_connection() {  # <jti> — best effort; prints nothing on success
@@ -2308,11 +2341,13 @@ _revoke_connection() {  # <jti> — best effort; prints nothing on success
 }
 
 cmd_connect() {
-  local revoke=0 print_only=0 name="" target=""
+  local revoke=0 print_only=0 name="" target="" auth="$CONNECT_AUTH_DEFAULT"
   while [ $# -gt 0 ]; do
     case "$1" in
       --revoke) revoke=1; shift ;;
       --print) print_only=1; shift ;;
+      --oauth) auth=oauth; shift ;;
+      --token) auth=token; shift ;;
       --name)
         [ $# -ge 2 ] || { echo "Error: --name requires a value" >&2; exit 1; }
         name="$2"; shift 2 ;;
@@ -2323,13 +2358,13 @@ cmd_connect() {
           exit 1
         fi
         shift 2 ;;
-      -*|"") echo "Usage: vibe connect [<owner>/<slug>] [--name N] [--print] [--revoke]" >&2; exit 1 ;;
+      -*|"") echo "Usage: vibe connect [<owner>/<slug>] [--name N] [--oauth|--token] [--print] [--revoke]" >&2; exit 1 ;;
       *)
         if [ -z "$target" ] && [[ "$1" != */* ]]; then
           echo "Error: vibe connect takes <owner>/<slug> (e.g. <owner>/$1). For your own vibe, run vibe connect with no slug in its project folder." >&2; exit 1
         fi
         if [ -n "$target" ]; then
-          echo "Usage: vibe connect [<owner>/<slug>] [--name N] [--print] [--revoke]" >&2; exit 1
+          echo "Usage: vibe connect [<owner>/<slug>] [--name N] [--oauth|--token] [--print] [--revoke]" >&2; exit 1
         fi
         target="$1"; shift ;;
     esac
@@ -2354,23 +2389,26 @@ cmd_connect() {
     exit 1
   fi
   mkdir -p "$HOME/.vibe-coded"
-  local key="${CONNECT_OWNER}--${VIBE_SLUG}" old_jti old_jtis old_name has_claude=0
+  local key="${CONNECT_OWNER}--${VIBE_SLUG}" old_jti old_jtis old_name old_oauth=0 has_claude=0
   old_jti=$(_connection_get "$key" jti)
   old_jtis=$(_connection_jtis "$key")
   old_name=$(_connection_get "$key" name)
+  # An --oauth registration is recorded with its name and no token of its own.
+  [ "$(_connection_get "$key" oauth)" != "true" ] || old_oauth=1
   # A record kept by a revoke that could not reach its tokens has no Claude
   # Code registration: the next connect, --print included, replaces it.
-  [ "$(jq -r --arg k "$key" '.[$k].registered' "$CONNECTIONS" 2>/dev/null)" != "false" ] || old_jti=""
+  [ "$(jq -r --arg k "$key" '.[$k].registered' "$CONNECTIONS" 2>/dev/null)" != "false" ] || { old_jti=""; old_oauth=0; }
   command -v claude >/dev/null 2>&1 && has_claude=1
 
   if [ "$revoke" = "1" ]; then
-    if [ -z "$old_jtis" ]; then
+    if [ -z "$old_jtis" ] && [ "$old_oauth" = "0" ]; then
       echo "No connection recorded for $CONNECT_OWNER/$VIBE_SLUG on this machine." >&2
       echo "To revoke every token for your account, use Revoke all at $WEB_BASE/account" >&2
       exit 1
     fi
     local revoke_result suspended=0 deleted=0 revoked_count=0 recorded_jti remove_output removed=0
     while IFS= read -r recorded_jti; do
+      [ -n "$recorded_jti" ] || continue
       if ! revoke_result=$(_api DELETE "/api/v1/vibes/${CONNECT_OWNER}/${VIBE_SLUG}/mcp-tokens/${recorded_jti}"); then
         echo "Error: revoke failed — try again, or use Revoke all at $WEB_BASE/account" >&2
         exit 1
@@ -2392,14 +2430,14 @@ cmd_connect() {
     done <<<"$old_jtis"
     # A kept record (old_jti cleared above) names no registration, and the
     # name may belong to another vibe's connection by now.
-    if [ "$has_claude" = "1" ] && [ -n "$old_jti" ]; then
+    if [ "$has_claude" = "1" ] && { [ -n "$old_jti" ] || [ "$old_oauth" = "1" ]; }; then
       if remove_output=$(claude mcp remove "${old_name:-$name}" -s user 2>&1); then
         case "$remove_output" in
           *"Removed MCP server"*) removed=1 ;;
         esac
       fi
     fi
-    echo "Revoked $revoked_count connection token(s) for $CONNECT_OWNER/$VIBE_SLUG."
+    [ -z "$old_jtis" ] || echo "Revoked $revoked_count connection token(s) for $CONNECT_OWNER/$VIBE_SLUG."
     if [ "$deleted" = "1" ]; then
       echo "$CONNECT_OWNER/$VIBE_SLUG no longer exists, so its remaining tokens no longer work. Removed their record from this machine."
     fi
@@ -2411,6 +2449,9 @@ cmd_connect() {
       _connection_set "$key" null
     fi
     [ "$removed" = "0" ] || echo "Removed '${old_name:-$name}' from Claude Code."
+    if [ "$old_oauth" = "1" ]; then
+      echo "Claude Code's browser sign-in to $CONNECT_OWNER/$VIBE_SLUG keeps working until it expires; to end it, use Revoke all at $WEB_BASE/account (it also signs out the CLI and every connected AI client)."
+    fi
     return 0
   fi
 
@@ -2423,10 +2464,15 @@ cmd_connect() {
     exit 1
   fi
 
-  local result token jti expires url
-  result=$(_api POST "/api/v1/vibes/${CONNECT_OWNER}/${VIBE_SLUG}/mcp-tokens" -d '{}') \
-    || exit 1  # _api has already said why
-  if ! echo "$result" | jq -e '.success == true and (.token | type == "string")' >/dev/null 2>&1; then
+  local result token="" jti="" expires="" url
+  if [ "$auth" = "oauth" ]; then
+    # The address only: the platform mints nothing, and Claude Code signs in itself.
+    result=$(_api GET "/api/v1/vibes/${CONNECT_OWNER}/${VIBE_SLUG}/mcp-tokens") || exit 1
+  else
+    result=$(_api POST "/api/v1/vibes/${CONNECT_OWNER}/${VIBE_SLUG}/mcp-tokens" -d '{}') \
+      || exit 1  # _api has already said why
+  fi
+  if ! echo "$result" | jq -e --arg auth "$auth" '.success == true and (if $auth == "oauth" then .url else .token end | type == "string")' >/dev/null 2>&1; then
     if [ "$(echo "$result" | jq -r '._originalError // .error // empty')" = "Vibe not found" ]; then
       echo "Error: Vibe $CONNECT_OWNER/$VIBE_SLUG not found or not shared with you" >&2
       exit 1
@@ -2447,12 +2493,17 @@ cmd_connect() {
     fi
     exit 1
   fi
-  token=$(echo "$result" | jq -r .token)
-  jti=$(echo "$result" | jq -r .jti)
-  expires=$(echo "$result" | jq -r .expiresAt)
+  if [ "$auth" = "token" ]; then
+    token=$(echo "$result" | jq -r .token)
+    jti=$(echo "$result" | jq -r .jti)
+    expires=$(echo "$result" | jq -r .expiresAt)
+  fi
   url=$(echo "$result" | jq -r '.url // empty')
   [ -n "$url" ] || url="https://$(_vibe_host production "$result" "$CONNECT_OWNER" "$VIBE_SLUG")/mcp"
-  if [ "$print_only" = "1" ] && [ -n "$old_jti" ]; then
+  if [ "$auth" = "oauth" ] && { [ "$print_only" = "1" ] || [ "$has_claude" = "0" ]; }; then
+    # Nothing was minted or registered, so nothing is recorded or revoked.
+    :
+  elif [ "$print_only" = "1" ] && { [ -n "$old_jti" ] || [ "$old_oauth" = "1" ]; }; then
     # Printing does not replace Claude Code's registered token. Keep its record
     # and track the extra token so --revoke can retire both later.
     _connection_set "$key" "$(jq -c --arg k "$key" --arg j "$jti" '.[$k] | .additionalJtis = ((.additionalJtis // []) + [$j] | unique)' "$CONNECTIONS")"
@@ -2471,12 +2522,20 @@ cmd_connect() {
     fi
     [ "$retired" = "0" ] || echo "Revoked $retired earlier connection token(s) for $CONNECT_OWNER/$VIBE_SLUG$([ "${#unrevoked[@]}" -eq 0 ] && echo ", including any made with --print on this machine")."
     # Keep any token we failed to revoke on record, so --revoke can retire it.
-    _connection_set "$key" "$(jq -cn --arg j "$jti" --arg e "$expires" --arg n "$name" \
+    _connection_set "$key" "$(jq -cn --arg j "$jti" --arg e "$expires" --arg n "$name" --arg auth "$auth" \
       --argjson extra "$(printf '%s\n' "${unrevoked[@]:-}" | jq -R 'select(length > 0)' | jq -s .)" \
-      '{jti: $j, expiresAt: $e, name: $n} + (if ($extra | length) > 0 then {additionalJtis: $extra} else {} end)')"
+      '(if $auth == "oauth" then {name: $n, oauth: true} else {jti: $j, expiresAt: $e, name: $n} end)
+        + (if ($extra | length) > 0 then {additionalJtis: $extra} else {} end)')"
   fi
 
-  if [ "$print_only" = "1" ] || [ "$has_claude" = "0" ]; then
+  if [ "$auth" = "oauth" ] && { [ "$print_only" = "1" ] || [ "$has_claude" = "0" ]; }; then
+    [ "$has_claude" = "0" ] && echo "Claude Code ('claude') is not on PATH. Run this where it is:"
+    echo ""
+    echo "  claude mcp add --transport http -s user $name $url"
+    echo ""
+    echo "Claude Code asks you to sign in with your vibe-coded.ai account in the browser the first time it uses '$name' (in a session: /mcp, then choose '$name')."
+    return 0
+  elif [ "$print_only" = "1" ] || [ "$has_claude" = "0" ]; then
     echo "Created a connection token for $CONNECT_OWNER/$VIBE_SLUG. Revoke it with: $again --revoke$([ "$print_only" = "1" ] && echo " (a later $again on this machine, without --print, revokes it too)")"
     echo "The token below is a secret: it acts as you on this vibe until it expires. Keep it out of files you share." >&2
     [ "$has_claude" = "0" ] && echo "Claude Code ('claude') is not on PATH. Run this where it is:"
@@ -2485,23 +2544,39 @@ cmd_connect() {
     echo ""
     if [ "$print_only" = "1" ] && [ -n "$old_jti" ]; then
       echo "Your existing Claude Code connection '${old_name:-$name}' keeps working with its current token. '$again --revoke' revokes both tokens."
+    elif [ "$print_only" = "1" ] && [ "$old_oauth" = "1" ]; then
+      echo "Your existing Claude Code connection '${old_name:-$name}' keeps its browser sign-in. '$again --revoke' revokes this token and removes that connection."
     fi
   else
     [ -n "$old_name" ] && [ "$old_name" != "$name" ] && claude mcp remove "$old_name" -s user >/dev/null 2>&1 || true
     claude mcp remove "$name" -s user >/dev/null 2>&1 || true
-    if ! claude mcp add --transport http -s user "$name" "$url" --header "Authorization: Bearer $token" >/dev/null; then
-      echo "Error: 'claude mcp add' failed. Revoking the new token." >&2
-      _revoke_connection "$jti" || true
+    local add_args=(--transport http -s user "$name" "$url")
+    [ "$auth" = "oauth" ] || add_args+=(--header "Authorization: Bearer $token")
+    if ! claude mcp add "${add_args[@]}" >/dev/null; then
+      echo "Error: 'claude mcp add' failed.${jti:+ Revoking the new token.}" >&2
+      [ -z "$jti" ] || _revoke_connection "$jti" || true
       _connection_set "$key" null
       exit 1
     fi
     echo "Connected '$name' → $url in Claude Code (all projects)."
+    if [ "$auth" = "token" ] && [ "$old_oauth" = "1" ]; then
+      echo "The browser sign-in Claude Code held for $CONNECT_OWNER/$VIBE_SLUG keeps working until it expires; to end it, use Revoke all at $WEB_BASE/account (it also signs out the CLI and every connected AI client)."
+    fi
     # Prove it: Claude Code's own health check, with the token it will use.
     local status
-    status=$(claude mcp get "$name" 2>&1 | sed -n 's/^ *Status: *//p;s/^ *Issue: *//p' | paste -sd ' ' -) || true
-    if [[ "$status" == *"✔"* ]]; then
+    status=$(claude mcp get "$name" 2>&1 | sed -n 's/^ *Status: *//p;s/^ *Issue: *//p' | paste -sd ' ' - | jq -Rrj "$CLEAN_JQ"' clean_line') || true
+    if [ "$auth" = "oauth" ] && [[ "$status" == *"Needs authentication"* ]]; then
+      echo "Check: $status"
+      echo "Start a new Claude Code session, run /mcp, choose '$name' and sign in with your vibe-coded.ai account in the browser. Claude Code keeps that sign-in until it expires; to end it, use Revoke all at $WEB_BASE/account (it also signs out the CLI and every connected AI client)."
+      echo "Remove from Claude Code: $again --revoke"
+      return 0
+    elif [[ "$status" == *"✔"* ]]; then
       echo "Check: $status"
       echo "Start a new Claude Code session to load its tools."
+      if [ "$auth" = "oauth" ]; then
+        echo "Remove from Claude Code: $again --revoke"
+        return 0
+      fi
     else
       echo "Check failed: ${status:-no status from 'claude mcp get $name'}" >&2
       if [ "$CONNECT_OWNER" = "$USER_SLUG" ]; then
@@ -2710,11 +2785,13 @@ _store_token() {
     return 1
   fi
 
-  mkdir -p ~/.vibe-coded
-  chmod 700 ~/.vibe-coded
-  if ! jq -n --arg t "$token" --arg u "$user_slug" --arg e "${expires_at:-}" \
-    --arg a "$API_BASE" '{apiUrl: $a, token: $t, userSlug: $u, expiresAt: $e}' \
-    > "$CREDS" || ! chmod 600 "$CREDS"; then
+  _private_folder || return 1
+  # jq alone reads the token, from its environment, never from an argument (visible in ps).
+  _credentials_json() {
+    VIBE_LOGIN_TOKEN="$token" jq -n --arg u "$user_slug" --arg e "${expires_at:-}" \
+      --arg a "$API_BASE" '{apiUrl: $a, token: env.VIBE_LOGIN_TOKEN, userSlug: $u, expiresAt: $e}'
+  }
+  if ! _write_private "$CREDS" _credentials_json; then
     echo "Error: Could not save the sign-in to $CREDS. Check that you can write to it, then run vibe login again." >&2
     return 1
   fi
@@ -2747,16 +2824,41 @@ _store_token() {
 # user before it starts waiting.
 PENDING_LOGIN="$HOME/.vibe-coded/pending-login.json"
 
+# Makes ~/.vibe-coded, the folder of the sign-in files, readable by the user
+# alone, and fails the sign-in when it cannot.
+_private_folder() {
+  if mkdir -p "$HOME/.vibe-coded" && chmod 700 "$HOME/.vibe-coded"; then return 0; fi
+  echo "Error: Could not make $HOME/.vibe-coded private (mode 700). Check that you own it, then run vibe login again." >&2
+  return 1
+}
+
+# Runs a command with its output in a temporary file in the folder of the path
+# named (mktemp creates it 0600) and renames it to that path only when the
+# command succeeds, so no version of the file is readable by other users and a
+# failed command leaves the old file. Args: path, command and its arguments.
+_write_private() {
+  local target="$1" tmp
+  shift
+  [ ! -d "$target" ] || return 1
+  tmp=$(mktemp "$target.XXXXXX" 2>/dev/null) || return 1
+  if "$@" > "$tmp" && mv -f "$tmp" "$target"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 _login_browser_start() {
   local resp
-  resp=$(curl -s -X POST "$API_BASE/auth/cli/start" -H "User-Agent: vibe-cli/1.0")
+  resp=$(curl -s -X POST "$API_BASE/auth/cli/start" -H "User-Agent: vibe-cli/$CLI_VERSION")
   if [ "$(echo "$resp" | jq -r '.success // false' 2>/dev/null)" != "true" ]; then
     echo "Could not start sign-in: $(echo "$resp" | jq -r "$CLEAN_JQ"' .error // "no response" | clean' 2>/dev/null)" >&2
     return 1
   fi
 
-  mkdir -p ~/.vibe-coded && chmod 700 ~/.vibe-coded
-  ( umask 077; echo "$resp" | jq '{deviceCode, verificationUriComplete, interval, expiresAt: (now + .expiresIn | floor)}' > "$PENDING_LOGIN" )
+  _private_folder || return 1
+  if ! _write_private "$PENDING_LOGIN" jq '{deviceCode, verificationUriComplete, interval, expiresAt: (now + .expiresIn | floor)}' <<<"$resp"; then
+    echo "Error: Could not save the sign-in in progress to $PENDING_LOGIN. Check that you can write to it, then run vibe login again." >&2
+    return 1
+  fi
 
   local url code
   url=$(echo "$resp" | jq -r '.verificationUriComplete')
@@ -2795,7 +2897,7 @@ _login_browser_finish() {
       return 1
     fi
     resp=$(printf '%s' "$body" | curl -s -X POST "$API_BASE/auth/cli/poll" \
-      -H "Content-Type: application/json" -H "User-Agent: vibe-cli/1.0" --data-binary @-)
+      -H "Content-Type: application/json" -H "User-Agent: vibe-cli/$CLI_VERSION" --data-binary @-)
     status=$(echo "$resp" | jq -r '.status // empty' 2>/dev/null)
     case "$status" in
       approved)
@@ -2955,7 +3057,14 @@ cmd_secrets() {
       printf 'NAME\tTYPE\tCREATED AT\n'
       echo "$RESULT" | jq -r '.secrets[] | [.name, .usageType, .createdAt] | @tsv'
       if [ "$(echo "$RESULT" | jq -r '.secrets | length')" = "0" ]; then
-        echo "No secrets yet. Create one: vibe secrets create <NAME>" >&2
+        local refusal
+        refusal=$(echo "$RESULT" | jq -c 'select(.createRefusal | type == "string" and length > 0) | {error: .createRefusal}')
+        if [ -n "$refusal" ]; then
+          printf 'No secrets yet. ' >&2
+          _entitlement_hint "$refusal" 'vibe secrets create <NAME>'
+        else
+          echo "No secrets yet. Create one: vibe secrets create <NAME>" >&2
+        fi
       fi
       ;;
     create)
@@ -3045,7 +3154,7 @@ cmd_secrets() {
         offset=$((offset + 100))
         [ -n "$name" ] && [ "$(printf '%s' "$RESULT" | jq --argjson o "$offset" '(.audit | length) > 0 and (.total // 0) > $o')" = "true" ] || break
       done
-      jq -s 'add // []' "$pages"
+      jq -s 'add // []' "$pages" | _clean_on_terminal
       rm -f "$pages"
       ;;
     *)
@@ -3070,7 +3179,7 @@ cmd_access() {
       if [ "$(echo "$RESULT" | jq -r '.access | length')" = "0" ]; then
         echo "No collaborators yet. Grant access from $WEB_BASE/account?vibe=$VIBE_SLUG&panel=access"
       else
-        echo "$RESULT" | jq '.access[] | {userId, role, user: .user.email}'
+        echo "$RESULT" | jq '.access[] | {userId, role, user: .user.email}' | _clean_on_terminal
       fi
       ;;
     grant|update|revoke|revoke-all)
@@ -3102,7 +3211,7 @@ Subcommands:
   upload <path> <key> [--content-type ct] [--ttl 300] [--preview]   (--key <key> also works)
       Upload a local file (sent straight to storage through a signed URL).
 
-  download <key> [--to <local-path>] [--ttl 120] [--preview]
+  download <key> [<local-path> | --to <local-path>] [--ttl 120] [--preview]
       Download a stored file to a local path (defaults to basename).
 
   url <key> [--expires <duration>] [--preview]
@@ -3167,18 +3276,17 @@ USAGE
 
   case "$sub" in
     upload)
-      # vibe files upload <local-path> <key>|--key <key> [--content-type <ct>] [--max-size <bytes>] [--ttl <secs>]
-      local local_path="${1:-}" key="" content_type="" max_size="" ttl=""
+      # vibe files upload <local-path> <key>|--key <key> [--content-type <ct>] [--ttl <secs>] [--preview]
+      local local_path="${1:-}" key="" content_type="" ttl=""
       [ -z "$local_path" ] && { echo "Usage: vibe files upload <local-path> <key>" >&2; exit 1; }
       shift
       while [ $# -gt 0 ]; do
         case "$1" in
-          --key|--content-type|--max-size|--ttl)
+          --key|--content-type|--ttl)
             [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
             case "$1" in
               --key) key="$2" ;;
               --content-type) content_type="$2" ;;
-              --max-size) max_size="$2" ;;
               --ttl) ttl="$2" ;;
             esac
             shift 2 ;;
@@ -3210,14 +3318,13 @@ USAGE
         esac
       fi
       local size; size=$(wc -c < "$local_path" | tr -d ' ')
-      [ -z "$max_size" ] && max_size="$size"
 
       # Mint signed URL
       local body; body=$(jq -n \
         --arg k "$key" --arg ct "$content_type" --arg environment "$environment" \
-        --argjson ms "$max_size" \
+        --argjson size "$size" \
         --argjson ttl "${ttl:-300}" \
-        '{key: $k, contentType: $ct, maxSize: $ms, ttl: $ttl, environment: $environment}')
+        '{key: $k, contentType: $ct, contentLength: $size, ttl: $ttl, environment: $environment}')
       local mint; mint=$(_api POST "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/r2/upload-url" -d "$body")
       _check_success "$mint" "File upload"
       local url; url=$(echo "$mint" | jq -r '.url')
@@ -3228,7 +3335,7 @@ USAGE
       local http_code; http_code=$(curl -s -o "$put_log" -w "%{http_code}" \
         -X PUT -H "Content-Type: $content_type" --data-binary "@$local_path" "$url") || http_code="000"
       if [ "$http_code" != "200" ] && [ "$http_code" != "204" ]; then
-        local put_error; put_error=$(jq -r '.error // empty' "$put_log" 2>/dev/null) || put_error=""
+        local put_error; put_error=$(jq -r "$CLEAN_JQ"' .error // empty | clean_line' "$put_log" 2>/dev/null) || put_error=""
         rm -f "$put_log"
         if [ "$http_code" = "000" ]; then echo "Upload failed: the request did not complete. Check your connection and retry." >&2
         else echo "Upload failed: HTTP $http_code${put_error:+: $put_error}" >&2; fi
@@ -3239,17 +3346,25 @@ USAGE
       ;;
 
     download)
-      # vibe r2 download <r2-key> [--to <local-path>] [--ttl <secs>]
+      # vibe files download <key> [<local-path> | --to <local-path>] [--ttl <secs>] [--preview]
       local key="${1:-}" to="" ttl=""
-      [ -z "$key" ] && { echo "Usage: vibe files download <key> [--to <path>]" >&2; exit 1; }
+      [ -z "$key" ] && { echo "Usage: vibe files download <key> [<local-path> | --to <local-path>] [--ttl 120] [--preview]" >&2; exit 1; }
       shift
       while [ $# -gt 0 ]; do
         case "$1" in
           --to|--ttl)
             [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
-            case "$1" in --to) to="$2" ;; --ttl) ttl="$2" ;; esac
+            case "$1" in
+              --to)
+                [ -z "$to" ] || { echo "Error: one destination only (got '$to' and '$2')." >&2; exit 1; }
+                to="$2" ;;
+              --ttl) ttl="$2" ;;
+            esac
             shift 2 ;;
-          *) echo "Unknown flag: $1" >&2; exit 1 ;;
+          -*) echo "Unknown flag: $1" >&2; exit 1 ;;
+          *)
+            [ -z "$to" ] || { echo "Error: one destination only (got '$to' and '$1')." >&2; exit 1; }
+            to="$1"; shift ;;
         esac
       done
       [ -z "$to" ] && to=$(basename "$key")
@@ -3323,8 +3438,8 @@ USAGE
         exit 1
       fi
       if [ -n "$has_expires" ]; then
-        # A time-limited link on the vibe host: it opens this one file for
-        # anyone holding it until it expires, whatever the access settings.
+        # A time-limited link on the vibe host: it opens whatever is stored under
+        # the key for anyone holding it until it expires, whatever the access settings.
         local seconds
         seconds=$(_duration_seconds "$expires") || { echo "Error: --expires takes a duration from 1s to 7d, such as 30m, 12h or 7d (got '$expires')." >&2; exit 1; }
         local body; body=$(jq -n --arg k "$key" --arg environment "$environment" --argjson ttl "$seconds" '{key: $k, ttl: $ttl, environment: $environment}')
@@ -3335,7 +3450,7 @@ USAGE
         expires_at=$(echo "$mint" | jq -r '.expiresAt')
         expires_iso=$(date -u -r "$expires_at" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || date -u -d "@$expires_at" '+%Y-%m-%d %H:%M UTC' 2>/dev/null) || expires_iso="$expires_at"
         echo "$link"
-        echo "Anyone with this link can open this one file until $expires_iso, whatever the vibe's access settings; after that it answers 403. Deleting the file or the vibe ends it sooner. Each open counts as a file read on the vibe."
+        echo "Anyone with this link can open whatever is stored under this name until $expires_iso (a file stored there later included), whatever the vibe's access settings; after that it answers 403. Deleting the vibe ends it sooner. Each open counts as a file read on the vibe."
         local built
         built=$(_quiet_vibe_lookup | jq -r --arg e "$environment" \
           '(.vibe // .) | select(.visibility != null) | if (if $e == "preview" then .previewBuildId else .productionBuildId end) != null then "built" else "unbuilt" end' 2>/dev/null) || true
@@ -3436,7 +3551,7 @@ USAGE
       fi
       # The quota is the owner's, so the figure covers every vibe on the account.
       echo "$RESULT" | jq -r 'def mib: . / 1048576 * 10 | round / 10 | tostring + " MiB"; "Files across all your vibes: \(.bytesUsed | mib) of \(.limitBytes | mib) used, \(.remainingBytes | mib) left."'
-      echo "A signed upload counts when its URL is issued, so an overwrite or an unused URL counts until the hourly recount."
+      echo "An upload counts when the file arrives; a file it overwrites stays counted until the hourly recount."
       ;;
 
     *) echo "Unknown files subcommand: $sub. Run 'vibe files help' for usage." >&2; exit 1 ;;
@@ -3565,7 +3680,7 @@ NODE
   # minutes belongs to an install that was killed.
   local skill_dir deps_dir lock waiting=""
   skill_dir="$(_resolve_skill_dir)"
-  deps_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime/$(jq -r '.version' "$skill_dir/package.json")"
+  deps_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime/$CLI_VERSION"
   if [ ! -f "$deps_dir/installed" ]; then
     lock="$deps_dir.lock"
     mkdir -p "${deps_dir%/*}"
@@ -3595,7 +3710,8 @@ NODE
   local plan="" plan_error="You are not signed in; run vibe login." lookup
   if [ -f "$CREDS" ]; then
     plan_error=""
-    if lookup=$( (_load_creds && _API_NO_RETRY=1 _plan_lookup "" --retry 0 --connect-timeout 3 --max-time 5) 2>&1 ); then
+    # FD 3 keeps retry progress on the terminal while errors are captured for the runtime.
+    if lookup=$( (_load_creds && _API_RETRY_NOTICE_FD=3 _plan_lookup "" --retry 0 --connect-timeout 3 --max-time 5) 3>&2 2>&1 ); then
       plan=$(printf '%s' "$lookup" | jq -r '.plan' 2>/dev/null) || plan=""
     else
       # The first line the lookup printed: the temporary-file, network or API
@@ -3646,7 +3762,7 @@ _print_command_help() {
       printf '%s\n' "Usage: vibe files upload <path> --key <key> [--content-type ct] [--ttl 300] [--preview]" "Upload a local file through a signed upload URL (Pro)."
       return ;;
     r2:download)
-      printf '%s\n' "Usage: vibe files download <key> [--to <local-path>] [--ttl 120] [--preview]" "Download a stored file to a local file. A page shows a stored file from /files/<key> on the vibe instead."
+      printf '%s\n' "Usage: vibe files download <key> [<local-path> | --to <local-path>] [--ttl 120] [--preview]" "Download a stored file to a local file. A page shows a stored file from /files/<key> on the vibe instead."
       return ;;
     r2:url)
       printf '%s\n' "Usage: vibe files url <key> [--expires <duration>] [--preview]" "Print the file's link on the vibe (/files/<key>), served under the vibe's access settings, and who can open it. With --expires (30m, 12h, up to 7d), print a link that anyone can open until it expires."
@@ -3676,8 +3792,8 @@ _print_command_help() {
     urls) printf '%s\n' "Usage: vibe urls" "Print preview and production app/MCP endpoints." ;;
     fetch) printf '%s\n' "Usage: vibe fetch <path> [--production] [--headers|-i] [--method M] [--header 'K: V'] [--data <string|@file>]" "Fetch a deployed route as the owner, including from a private vibe. Targets the preview build; --production targets production. GET by default; --header is repeatable. Authorization and Cookie never reach the worker. For a machine endpoint, send a dedicated secret in X-Webhook-Token and check it against await env.VIBE_SECRETS.get('SYNC_TOKEN') in the worker; create it with vibe secrets create SYNC_TOKEN (Pro). Provider signature headers and X-Webhook-* are forwarded." "" "2xx and 3xx responses succeed. Redirects are not followed; 3xx prints the Location header when present." "--headers (-i) prints the status line and all response headers except cookies before the body." "The → owner/slug (env) line goes to stderr; stdout carries only the response." ;;
     call) printf '%s\n' "Usage: vibe call <tool> ['{\"arg\":\"value\"}'] [--production]" "Call one live MCP tool as the owner and print its text result. Targets the preview build; --production targets production." "The → owner/slug (env) line goes to stderr; stdout carries only the result." ;;
-    sql) printf '%s\n' "Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write]" "Run one SQL statement on the vibe's own database as the owner (Pro or Pro+; after a downgrade to Free, reads and most DELETEs still run). Targets the preview database; --production the published one." "Read-only by default: only SELECT (or WITH ... SELECT) runs. --write runs INSERT, UPDATE, DELETE or REPLACE, and each write is recorded in an audit log. Schema changes (CREATE, ALTER, DROP, PRAGMA) are refused: make them in the worker's code." "List tables with vibe sql \"SELECT name, sql FROM sqlite_master WHERE type = 'table'\" and a table's columns with vibe sql \"SELECT * FROM pragma_table_xinfo('notes')\" (PRAGMA statements are refused)." "Put values in --params for ? placeholders; numbers bind as numbers, so send a value for a TEXT column as a string (\"42\", not 42); pass a whole number past 9007199254740991 as a string." "Prints the column names, then each row, as JSON arrays on stdout, at most 1,000 rows and 1 MB; the summary goes to stderr." "It runs on the platform, not on vibe dev's local database: vibe dev seed <file.sql> applies SQL there." ;;
-    connect) printf '%s\n' "Usage: vibe connect [<owner>/<slug>] [--name N] [--print|--revoke]" "Register or revoke a scoped MCP connection in Claude Code: this vibe, or <owner>/<slug> for a vibe shared with you." "--print creates a real connection token and prints its command. Revoke it with: vibe connect [<owner>/<slug>] --revoke" ;;
+    sql) printf '%s\n' "Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write]" "Run one SQL statement on the vibe's own database as the owner (Pro or Pro+; after a downgrade to Free, reads and most DELETEs still run). Targets the preview database; --production the published one." "Read-only by default: only SELECT (or WITH ... SELECT) runs. --write runs INSERT, UPDATE, DELETE or REPLACE, and each write is recorded in an audit log. Schema changes (CREATE, ALTER, DROP, PRAGMA) are refused: make them in the worker's code." "List tables with vibe sql \"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'\" and a table's columns with vibe sql \"SELECT * FROM pragma_table_xinfo('notes')\" (PRAGMA statements are refused)." "Put values in --params for ? placeholders; numbers bind as numbers, so send a value for a TEXT column as a string (\"42\", not 42); pass a whole number past 9007199254740991 as a string." "Prints the column names, then each row, as JSON arrays on stdout, at most 1,000 rows and 1 MB; the summary goes to stderr." "It runs on the platform, not on vibe dev's local database: vibe dev seed <file.sql> applies SQL there." ;;
+    connect) printf '%s\n' "Usage: vibe connect [<owner>/<slug>] [--name N] [--oauth|--token] [--print|--revoke]" "Register or revoke a scoped MCP connection in Claude Code: this vibe, or <owner>/<slug> for a vibe shared with you." "--token registers it with a connection token$([ "$CONNECT_AUTH_DEFAULT" = token ] && echo " (the default)"); --oauth registers it with no token, and Claude Code signs in through your browser$([ "$CONNECT_AUTH_DEFAULT" = oauth ] && echo " (the default)")." "--print creates a real connection token and prints its command (with --oauth, only the command). Revoke it with: vibe connect [<owner>/<slug>] --revoke" ;;
     logs) printf '%s\n' "Usage: vibe logs [build-id]" "Show build logs only; defaults to the last build started from this machine; vibe logs <id> for another. Worker console output is not visible anywhere." ;;
     settings) printf '%s\n' "Usage: vibe settings [--title T] [--visibility private|unlisted|public] [--interaction public|public_read|authenticated|invite_only]" "View settings or update the title; exposure changes are web-only and exit non-zero." ;;
     access) printf '%s\n' "Usage: vibe access list|grant|update|revoke|revoke-all [args]" "List access in the CLI; owner-only mutations are completed on the website." ;;
@@ -3710,7 +3826,7 @@ _version_newer() {
 _update_notice() {
   [ -n "${VIBE_NO_UPDATE_CHECK:-}" ] && return 0
   local cache="$HOME/.vibe-coded/latest-version" current latest=""
-  current=$(jq -r '.version // empty' "$(_resolve_skill_dir)/package.json" 2>/dev/null) || return 0
+  current="$CLI_VERSION"
   [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
   if [ -f "$cache" ] && [ -n "$(find "$cache" -mtime -1 2>/dev/null)" ]; then
     latest=$(head -c 32 "$cache" 2>/dev/null) || true
@@ -3752,6 +3868,8 @@ if [ $# -ge 2 ]; then
   done
 fi
 
+CLI_VERSION=$(jq -er '.version | select(type == "string" and length > 0)' "$(_resolve_skill_dir 2>/dev/null)/package.json" 2>/dev/null) || CLI_VERSION="unknown"
+
 case "${1:-help}" in
   help|--help|-h|--version|-V|version) ;;
   *) _update_notice || true ;;
@@ -3759,7 +3877,7 @@ esac
 
 case "${1:-help}" in
   --version|-V|version)
-    echo "vibe $(jq -r '.version // "unknown"' "$(_resolve_skill_dir)/package.json" 2>/dev/null || echo unknown)" ;;
+    echo "vibe $CLI_VERSION" ;;
   init)            shift; cmd_init "$@" ;;
   templates)       cmd_templates ;;
   list)            shift; [ $# -eq 0 ] || { echo "Usage: vibe list" >&2; exit 1; }; cmd_list ;;

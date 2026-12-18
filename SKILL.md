@@ -1,6 +1,6 @@
 ---
 name: vibe-coded-ai
-version: 0.10.0
+version: 0.11.0
 description: Build, host, and connect vibes on vibe-coded.ai from your coding agent — data stores your AI reads and writes through MCP tools, or static and Vue web apps. Covers the whole lifecycle — scaffold, run locally, preview, publish, connect an AI client — plus settings, access, and secrets.
 allowed-tools:
   - Bash
@@ -232,9 +232,7 @@ Details and examples (including running SQL against a live vibe):
 - The frontend calls the worker with relative `/api/` paths, never absolute URLs.
 - Create SQL tables in code (`CREATE TABLE IF NOT EXISTS`); preview starts empty.
   Any Pro vibe can switch to SQL: use `env.VIBE_D1` and rebuild.
-- **Key-value `list()` lags new writes by up to a minute.** Don't build a list tool on
-  `list()` alone; use the pattern in `references/platform-patterns.md` (the
-  templates do), or use SQL.
+- Key-value storage is strongly consistent: `get()` and `list()` see every earlier write.
 - Key-value, file and SQL calls share a budget of 500 storage operations per request on
   Free, 10,000 on paid plans (a read or SQL statement counts 1; a write, list or delete
   counts 10); SQL rows read and written also count toward monthly calls. Paginate large jobs

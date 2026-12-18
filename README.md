@@ -32,7 +32,7 @@ vibe login
 vibe --help
 ```
 
-Then prompt your coding agent; the skill does the rest. The [quickstart](https://vibe-coded.ai/docs/quickstart) walks through the first vibe.
+Then prompt your coding agent; the skill does the rest. [Build your first vibe](https://vibe-coded.ai/docs/quickstart) walks through it.
 
 ## Tests
 

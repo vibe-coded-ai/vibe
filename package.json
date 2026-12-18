@@ -1,6 +1,6 @@
 {
   "name": "vibe-coded-ai-skill",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "description": "Local dev runtime for the vibe-coded.ai CLI skill (vibe dev).",
@@ -15,5 +15,8 @@
     "chokidar": "^3.6.0",
     "esbuild": "^0.23.0",
     "miniflare": "^3.20240925.0"
+  },
+  "overrides": {
+    "workerd": "1.20261124.2"
   }
 }

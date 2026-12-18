@@ -48,6 +48,8 @@ export default {
       }
       return json({ success: false, error: 'Not found' }, 404);
     } catch (error) {
+      // Plan gates and read-only secret reads: the platform answers with a 403
+      if (error?.code === 'ENTITLEMENT_EXCEEDED' || error?.code === 'SECRET_READ_ONLY') throw error;
       return json({ success: false, error: error.message }, 500);
     }
   }
@@ -85,8 +87,10 @@ async fetch(request, env, ctx) {
 }
 ```
 
-Work registered with `ctx.waitUntil` before returning may run until 140 seconds
-after the request opened; its storage calls count against the same per-request budget.
+Work registered with `ctx.waitUntil` before returning runs for at most 30 seconds
+after the response is sent. Work still running then is cancelled: its `catch` and
+`finally` blocks do not run, so it cannot record the failure. Its storage calls
+count against the same per-request budget.
 
 Worker console output is not visible anywhere. `vibe logs` (MCP: `logs`) shows
 build logs only.

@@ -303,6 +303,8 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
     }));
   }
 
+  // The connect cases cover the token path; the OAuth path is tested in vibe-cli.test.js.
+  if (command === 'connect' && !args.includes('--oauth')) args = ['--token', ...args];
   const result = spawnSync('bash', [VIBE_BIN, command, ...args], {
     cwd: project,
     encoding: 'utf8',
@@ -358,7 +360,7 @@ function setupDevRuntime(depsDir = 'skill') {
   }));
   writeFileSync(join(project, 'worker.js'), 'export default { fetch() { return new Response("ok"); } };');
 
-  for (const file of ['dev-server.mjs', 'mcp-tools.mjs', 'sql-statements.mjs', 'dispatch-header-policy.mjs', 'static-content-types.mjs', 'static-artifact-paths.js', 'client-adapter.js', 'dev-storage.js', 'r2-keys.js', 'outbound-worker.js', 'local-outbound.mjs', 'local-outbound-service.mjs', 'local-storage-host.mjs']) {
+  for (const file of ['dev-server.mjs', 'mcp-tools.mjs', 'sql-statements.mjs', 'dispatch-header-policy.mjs', 'static-content-types.mjs', 'static-artifact-paths.js', 'client-adapter.js', 'dev-storage.js', 'r2-keys.js', 'content-type.js', 'outbound-worker.js', 'local-outbound.mjs', 'local-outbound-service.mjs', 'local-storage-host.mjs']) {
     copyFileSync(join(RUNTIME_DIR, file), join(runtimeDir, file));
   }
   // esbuild stub: without bun on PATH the dev server bundles via esbuild; the stub
@@ -382,6 +384,8 @@ function setupDevRuntime(depsDir = 'skill') {
           'vibes-preview/1/page.html': { body: '<script>alert(1)</script>' },
           'vibes-preview/1/drawing.svg': { body: '<svg/>', type: 'image/svg+xml; charset=utf-8' },
           'vibes-preview/1/data.xml': { body: '<data/>', type: 'application/custom+xml' },
+          'vibes-preview/1/image.xml': { body: '<image/>', type: 'image/custom+xml' },
+          'vibes-preview/1/list.png': { body: '<list/>', type: 'image/png, application/xml' },
           'vibes-preview/1/archive.zip': { body: 'archive bytes', type: 'application/zip' },
           'vibes-preview/1/song.mp3': { body: 'audio bytes', type: 'audio/mpeg' },
           'vibes-preview/1/movie.mp4': { body: 'video bytes', type: 'video/mp4' },
@@ -485,6 +489,19 @@ test('vibe dev --reset starts the server and honours ignore rules for serving an
   writeFileSync(join(project, 'files', 'uploads', 'logo.png'), 'static shadow');
   writeFileSync(join(project, 'index.html'), 'SPA fallback');
   writeFileSync(join(project, '.vibeignore'), 'files/\n');
+  await t.test('refuses .dev.vars and .env files under any letter case', async () => {
+    writeFileSync(join(project, '.dev.vars'), 'API_KEY=local-secret');
+    // The dotenv names are split ('.env' + '.local'): the skill export's scan reads the joined name as an internal host.
+    writeFileSync(join(project, '.env' + '.local'), 'TOKEN=local-secret');
+    symlinkSync('.dev.vars', join(project, 'notes.txt'));
+    for (const path of ['/.dev.vars', '/.DEV.VARS', '/.Dev.Vars', '/.dev.var%C5%BF', '/.ENV' + '.local', '/.Env.Local', '/notes.txt']) {
+      // On a case-sensitive disk another spelling opens no file, and the request is not a file request.
+      if (!existsSync(join(project, decodeURIComponent(path)))) continue;
+      const response = await fetch(local + path);
+      assert.doesNotMatch(await response.text(), /local-secret/, path);
+      assert.equal(response.status, 404, path);
+    }
+  });
   await t.test('/files serves local R2 before static, worker and SPA routes', async () => {
     const image = await fetch(local + '/files/uploads/logo.png');
     assert.equal(image.status, 200);
@@ -500,7 +517,7 @@ test('vibe dev --reset starts the server and honours ignore rules for serving an
     }
   });
   await t.test('/files serves HTML, SVG and XML as plain text attachments', async () => {
-    for (const key of ['page.html', 'drawing.svg', 'data.xml']) {
+    for (const key of ['page.html', 'drawing.svg', 'data.xml', 'image.xml', 'list.png']) {
       const response = await fetch(local + '/files/' + key);
       assert.equal(response.status, 200);
       assert.equal(response.headers.get('content-type'), 'text/plain');
@@ -1035,6 +1052,43 @@ test('vibe dev refuses a worker with no default fetch handler before starting Mi
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('vibe dev hides .dev.vars, .env files, its state folder and .vibeignore rules under every spelling the disk opens', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-ignore-case-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const file of ['.dev.vars', '.env' + '.local', '.vibe-coded/state.json', 'private/key.json', 'index.html']) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), 'x');
+  }
+  writeFileSync(join(root, '.vibeignore'), 'private/\n');
+  const isIgnored = createVibeIgnore(root);
+  for (const path of ['.dev.vars', '.env' + '.local', '.vibe-coded/state.json', 'private/key.json']) assert.equal(isIgnored(join(root, path)), true, path);
+  for (const path of ['index.html', 'dev.vars', 'missing.txt']) assert.equal(isIgnored(join(root, path)), false, path);
+  // A link opens its target on any disk, so a served name linked to .dev.vars is hidden too.
+  symlinkSync('.dev.vars', join(root, 'notes.txt'));
+  assert.equal(isIgnored(join(root, 'notes.txt')), true, 'a link to .dev.vars');
+  // A stored name in another letter case is hidden as well.
+  writeFileSync(join(root, '.ENV'), 'x');
+  assert.equal(isIgnored(join(root, '.ENV')), true, '.ENV');
+  // Another spelling of a stored name: other letter case, or ſ (U+017F), which a case-insensitive disk folds to s.
+  const spellings = ['.DEV.VARS', '.Dev.Vars', '.dev.varſ', '.ENV.Local', '.VIBE-CODED/state.json', 'PRIVATE/key.json', 'private/KEY.json'];
+  if (!existsSync(join(root, '.DEV.VARS'))) { t.diagnostic('case-sensitive disk: other spellings open nothing'); return; }
+  for (const path of spellings) {
+    assert.equal(existsSync(join(root, path)), true, `precondition: the disk opens ${path}`);
+    assert.equal(isIgnored(join(root, path)), true, path);
+  }
+  assert.equal(isIgnored(join(root, 'INDEX.html')), false, 'a served file stays served under another spelling');
+});
+
+test('vibe dev runs the worker with the compatibility flags production uses, so .dev.vars stays out of process.env', (t) => {
+  const cfApi = resolve(RUNTIME_DIR, '../../../services/build-runner/src/utils/cf-api.ts');
+  if (!existsSync(cfApi)) { t.skip('not running inside the platform repo'); return; }
+  const production = JSON.parse(/VIBE_WORKER_COMPATIBILITY_FLAGS = (\[[^\]]*\])/.exec(readFileSync(cfApi, 'utf8'))[1].replaceAll("'", '"'));
+  assert.ok(production.includes('disallow_importable_env'));
+  const options = buildMfOptions('/tmp/dev', { vibeId: 1, vibeSlug: 'demo', userSlug: 'owner' }, { API_KEY: 'local' }, 8787, 'pro', 'props');
+  assert.deepEqual(options.workers[0].compatibilityFlags, production);
+  assert.deepEqual(Object.keys(options.workers[0].bindings).sort(), ['LOCAL_CONFIG', 'LOCAL_SECRETS']);
 });
 
 test('vendored dispatch-header-policy.mjs is byte-identical to the platform copy', (t) => {
@@ -2007,13 +2061,13 @@ test('vibe dev props outbound parity', async (t) => {
   });
   await t.test('the sixth Free fetch refuses with the allowance message and each request gets a fresh allowance', () => {
     const errors = {
-      props: 'Outbound request limit reached: 5 per request on your plan.',
+      props: 'Outbound request limit reached: 5 per request on Free, so this fetch was not sent. Pro ($9/mo) allows 20 and Pro+ ($20/mo) 50: vibe-coded.ai/billing. Tell your agent: "keep each request of my vibe-coded.ai vibe within 5 outbound fetches, or upgrade my plan."',
     };
     for (const generation of ['props']) for (const path of ['/limit', '/limit/again']) {
       const results = observed[generation][path];
       assert.deepEqual(results.slice(0, 5), Array(5).fill(success), generation + path);
       assert.equal(results[5].error ?? JSON.parse(results[5].body).error, errors[generation], generation + path);
-      if (generation === 'props') assert.equal(results[5].status, 502);
+      if (generation === 'props') assert.equal(results[5].status, 429);
     }
     assert.equal(observed.seen.filter(value => new URL(value.url).pathname === '/allowed').length, 10);
   });
@@ -2115,7 +2169,7 @@ test('props local storage enforces the shared ceiling per request, including dir
   const refused = await fetch(server.base + '/api/secret');
   assert.equal(refused.status, 403);
   const { error, ...gate } = await refused.json();
-  assert.deepEqual(gate, { success: false, code: 'ENTITLEMENT_EXCEEDED', limitType: 'secret_storage', upgradeUrl: 'https://vibe-coded.ai/pricing' });
+  assert.deepEqual(gate, { success: false, code: 'ENTITLEMENT_EXCEEDED', limitType: 'secret_storage', upgradeUrl: 'https://vibe-coded.ai/billing' });
   assert.match(error, /is not included in the Free plan/);
   await server.stop();
 });

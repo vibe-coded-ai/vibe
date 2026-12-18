@@ -16,7 +16,8 @@ The platform answers CORS preflights before the worker; a vibe's page calls its 
 What counts as an API call, and what the worker can connect to: [plan terms](plan-terms.md).
 
 `usage` reports account-wide key-value, SQL and file storage; SQL includes preview and production databases.
-Outbound `fetch`, outbound WebSocket and `EventSource` are allowed: 5 per request on Free, 20 on Pro, 50 on Pro+. Fetch follows redirects; each hop uses one slot. Builds refuse `cloudflare:sockets`, `node:net`/`net`, `node:tls`/`tls`, `node:module`/`module` (and `createRequire` through it) and non-literal dynamic `import()`, naming the file and line; this covers dependencies and emitted bundles. Default `node:process`/`process` imports work; builds reject process namespace/dynamic imports, `require`, star re-exports and named `getBuiltinModule` imports. A handler must send its first byte within 30 seconds or the platform answers 504. Work registered with `ctx.waitUntil` before returning may run until 140 seconds after the request opened; its storage calls count against the same per-request budget (see `worker-template.md`). Inbound WebSocket upgrades are refused with HTTP 400.
+Outbound `fetch`, outbound WebSocket and `EventSource` are allowed: 5 per request on Free, 20 on Pro, 50 on Pro+. Fetch follows redirects; each hop uses one slot. Builds refuse `cloudflare:sockets`, `node:net`/`net`, `node:tls`/`tls`, `node:module`/`module` (and `createRequire` through it) and non-literal dynamic `import()`, naming the file and line; this covers dependencies and emitted bundles. Default `node:process`/`process` imports work; builds reject process namespace/dynamic imports, `require`, star re-exports and named `getBuiltinModule` imports. A handler must send its first byte within 30 seconds or the platform answers 504. Work registered with `ctx.waitUntil` before returning runs for at most 30 seconds after the response is sent; work still running then is cancelled and its `catch` and `finally` blocks do not run. Its storage calls count against the same per-request budget (see `worker-template.md`). Inbound WebSocket upgrades are refused with HTTP 400.
+A vibe's source holds at most 10,000 files, and one source upload at most 1,000 (counting the paths it deletes). `vibe preview` uploads the whole project folder at once, so a CLI project holds at most 1,000 files; past that `vibe preview` saves nothing and names the count. `push_source` keeps the files it does not name, so through MCP a source grows to 10,000 in batches. One build serves at most 5,000 files and 500 MiB (from `dist/`, or from the project folder when there is no `dist/`); a build past either is refused with a message naming the cap.
 Monthly calls include API calls, builds, storage operations and SQL rows read and written. Key-value, file and SQL calls share 500 storage operations per request on Free, 10,000 on paid plans (a read or SQL statement counts 1, a batch one per statement; a write, list or delete counts 10 per key) and are charged to monthly calls in the same proportion. Each preview build and each publish counts as about 2,222 calls on Free or 833 on Pro and Pro+ against the monthly allowance. Preview builds also count toward the hourly and daily build caps; publishing does not count toward these build caps.
 MCP `usage` returns the plan's call cost for each preview build or publish as `monthlyCalls.buildCallEquivalent`; `vibe status --plan` prints the same cost.
 At the monthly allowance, `usage` reports `monthlyCalls.paused: true` and `monthlyCalls.pauseMessage`; its text and `vibe status --plan` name the paused operations, UTC reset date, and how to upgrade or wait. `create_vibe` and `vibe init` include the same warning in their creation notes. Creation still uses a vibe slot; builds remain paused. No pause warning appears under the allowance. An unavailable ledger leaves the status unknown unless the existing budget verdict keeps the account paused.
@@ -89,7 +90,7 @@ database). Do this rather than adding an admin tool to the vibe, which anyone
 the vibe's access settings let in could call. Schema changes (CREATE, ALTER,
 DROP, PRAGMA) are refused: make those in the worker's code. When the account's
 storage is full, DELETE still runs, so it can free space. To list tables, run
-`SELECT name, sql FROM sqlite_master WHERE type = 'table'`; for a table's
+`SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'`; for a table's
 columns, `SELECT * FROM pragma_table_xinfo('items')`. Put values in `params` for `?`
 placeholders; numbers bind as numbers, so send a value for a TEXT column as a
 string (`"42"`, not `42`), and pass a whole number past 9007199254740991 as a
@@ -148,7 +149,7 @@ async function upload_url(key, contentType, contentLength, env) {
 // Frontend: get the URL, PUT the file to it, then show it from /files/<key>
 ```
 
-`createUploadUrl` returns `{ url, expiresAt }`: a link on the vibe's own host
+`createUploadUrl` returns `{ url, expiresAt }` (`expiresAt` in Unix seconds): a link on the vibe's own host
 that takes one PUT of exactly `contentLength` bytes (required, at most 100 MB)
 before `expiresAt` (`ttl` at most 600 seconds). A second PUT, a different size
 or, when `contentType` was given, a different Content-Type is refused with a
@@ -161,8 +162,8 @@ PUTs to its own origin, so no CORS setup is needed.
 **Downloading outside the page** (a script, another server): the worker
 mints `createDownloadUrl(key)`, a `/files/<key>?exp=…&kid=…&sig=…` link on the vibe's
 own host that lasts at most 120 seconds. Until then anyone holding it can open
-that one file with GET or HEAD, whatever the vibe's access settings; each open
-counts as a file read. A page does not need this: use `/files/<key>`.
+whatever is stored under that name with GET or HEAD, whatever the vibe's access
+settings; each open counts as a file read. A page does not need this: use `/files/<key>`.
 
 Through MCP, expose file operations as worker tools and
 invoke them with call_tool. For an operation the worker does not expose, add an
@@ -176,7 +177,7 @@ These default to production's files; add `--preview` for the preview tree.
 `vibe files url <key> --expires 7d` (30m, 12h, at most 7d) prints a link anyone can open until it expires, even on a private vibe; it opens only that file. `vibe dev` refuses `createDownloadUrl` and `createUploadUrl`; test them on preview.
 The preview host serves the preview tree and the production host the production tree; upload to both when a page needs the file in both.
 `vibe files usage` (MCP: get_vibe's `r2BytesUsed`) reports file storage across both trees; account `usage` reports key-value, SQL and file storage.
-Uploads through a link count at once; files the worker writes with `put()` count within the hour.
+Uploads through a link and the worker's `put()` writes count toward account `usage` as soon as they complete; get_vibe's `r2BytesUsed` is the hourly scan's per-vibe figure.
 
 **Check a private vibe with curl:** the token in `~/.vibe-coded/credentials.json`
 works on the vibe host as `Authorization: Bearer <token>`, the same as the API.
@@ -211,6 +212,8 @@ A worker token cannot bypass the platform's access gate. Gate the endpoint with
 the token stored as a secret, sent in an
 `X-Webhook-Token` header. Authorization and Cookie never reach your worker;
 provider signature headers (Stripe, Svix…) and any `X-Webhook-*` header do.
+A cookie your page script sets for the whole `vibe-coded.app` domain is
+readable by other vibes' pages there: keep secrets and sessions out of page-script cookies.
 
 ```javascript
 // Create SYNC_TOKEN with set_secret through MCP or vibe secrets create through the CLI.
