@@ -74,7 +74,7 @@ _load_creds() {
 
 _load_manifest() {
   if [ ! -f ".vibe-coded.json" ]; then
-    echo "Error: No .vibe-coded.json in current directory. Run vibe $VIBE_COMMAND from your vibe's folder (the one with .vibe-coded.json), or set this folder up with 'vibe init <slug>' (add --adopt for a vibe you already own)." >&2
+    echo "Error: No .vibe-coded.json in current directory. Run vibe $VIBE_COMMAND from your vibe's folder (the one with .vibe-coded.json), or set this folder up with 'vibe init <slug>'. Add --adopt to link a vibe you already own, optionally with --template <name> to copy the template's files." >&2
     _shared_vibe_guidance "$VIBE_COMMAND"
     exit 1
   fi
@@ -268,6 +268,9 @@ _api() {
   retry_after=$(awk 'tolower($1) == "retry-after:" { value = $2; sub(/\r$/, "", value) } END { print value }' "$headers")
   rm -f "$headers"
   if [ "$http_status" = "401" ]; then
+    # The sign-in message replaces the body, so a CLI older than the
+    # platform's minimum gets the update notice it carries here.
+    _print_cli_update "$body" || true
     _login_expired "$error_suffix"
     return 1
   fi
@@ -293,6 +296,7 @@ _api() {
       _API_RETRIED=1 _api "$method" "$path" "$@"
       return
     fi
+    _print_cli_update "$body" || true
     if [[ "$retry_after" =~ ^[0-9]+$ ]]; then
       echo "Too many requests; try again in $retry_after second$([ "$retry_after" = 1 ] || echo s).$error_suffix" >&2
     else
@@ -376,6 +380,15 @@ _current_plan() {
   local result
   result=$(_plan_lookup) || return 1
   echo "$result" | jq -r '.plan'
+}
+
+# Print the update notice the platform sends a CLI older than its minimum, in
+# an answer's cliUpdate field, on stderr (or the descriptor a caller that
+# reads stderr names in _API_RETRY_NOTICE_FD). True when the answer carried one.
+_print_cli_update() {
+  local notice
+  notice=$(printf '%s' "$1" | jq -er "$CLEAN_JQ"' .cliUpdate | select(type == "string" and length > 0) | clean' 2>/dev/null) || return 1
+  printf '%s\n' "$notice" >&"${_API_RETRY_NOTICE_FD:-2}"
 }
 
 # True when an API result is a plan gate
@@ -614,25 +627,60 @@ _print_sql_setting_up() {
   echo "Its $2 SQL database is still being set up (usually ready within two minutes of the build or publish that created it); until then SQL calls answer 'still being set up', and no rebuild is needed. 'vibe status' says when it is ready."
 }
 
+# Match detect-config.ts using only files in the upload. A nonempty vibe
+# command takes precedence over a package build script that JS treats as truthy.
+_has_build_step() {
+  if jq -e 'index("vibe.json")' "$1" >/dev/null && \
+     jq -se 'length == 1 and (.[0].build | type == "string" and length > 0)' vibe.json >/dev/null 2>&1; then
+    return 0
+  fi
+  jq -e 'index("package.json")' "$1" >/dev/null && \
+    jq -se 'length == 1 and (.[0].scripts.build | . != null and . != false and . != 0 and . != "")' package.json >/dev/null 2>&1
+}
+
+# The preflight and _print_served_files share the source paths the build
+# can serve. Exclude root project files (src/utils/static-artifact-paths.ts)
+# and skipped directories and lockfiles at any depth (upload-artifacts.ts).
+_served_files() {
+  jq -c '
+    def excluded_dir: test("(^|/)(node_modules|\\.git|\\.cache|\\.npm|\\.bun)/");
+    def lockfile: test("(^|/)(bun\\.lockb|bun\\.lock|package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock)$");
+    def root_excluded:
+      (contains("/") | not) and (
+        (. as $f | ["worker.js","worker.ts","worker.mjs","worker.cjs","package.json",".vibe-coded.json","template.json","vibe.json"] | index($f))
+        or test("^tsconfig.*\\.json$") or test("^wrangler.*\\.(toml|jsonc?)$") or startswith("vite.config.")
+        or (ascii_downcase as $l | ["agents.md","claude.md","gemini.md","model.md","observations.md","spec.md","todo.md","notes.md","readme.md"] | index($l))
+        or (ascii_downcase | endswith("-model.md"))
+      );
+    map(select((excluded_dir or lockfile or root_excluded) | not))'
+}
+
 # After a preview build, list the uploaded files it serves at their paths.
 # The build record says where its files came from: "dist" (the build's output,
 # so none of the uploaded files is served as-is) or "source" (no dist/, so the
 # uploaded files are). A platform that does not report it gets the wording
-# that covers both. Args: build id, JSON array of servable paths, access text.
+# that covers both. Args: build id, JSON array of servable paths (used when
+# the build does not list the files it serves), access text, build step, worker.
 _print_served_files() {
-  local build_id="$1" listed="$2" file_access="$3" served_from="" build listed_count
+  local build_id="$1" listed="$2" file_access="$3" build_step="$4" has_worker="$5" served_from="" build listed_count
   if [[ "$build_id" =~ ^[0-9]+$ ]] && build=$(_API_NO_RETRY=1 _api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$build_id" 2>/dev/null); then
     served_from=$(printf '%s' "$build" | jq -r '.build.servedFrom // empty' 2>/dev/null) || served_from=""
+    # The platform's list of what the build serves leaves out the files the
+    # worker imports, which only the build can tell.
+    if [ "$served_from" = "source" ]; then
+      listed=$(printf '%s' "$build" | jq -ce '.build.servedFiles | select(type == "array") | map(select(type == "string"))' 2>/dev/null) || listed="$2"
+    fi
   fi
   listed_count=$(printf '%s' "$listed" | jq 'length')
   if [ "$served_from" = "dist" ] || [ "$listed_count" -eq 0 ]; then return 0; fi
   local these="these $listed_count are"
   if [ "$listed_count" -eq 1 ]; then these="this 1 is"; file_access="${file_access//their paths/its path}"; fi
   if [ "$served_from" = "source" ]; then
-    echo "This build has no dist/, so the uploaded files are served: $these $file_access$(_has_worker && echo " (any the worker imports are bundled and not served)"):"
-  elif jq -e '(.scripts.build // empty) | type == "string"' package.json >/dev/null 2>&1 \
-     || jq -e '(.build // empty) | type == "string"' vibe.json >/dev/null 2>&1; then
+    echo "This build has no dist/, so the uploaded files are served: $these $file_access$([ "$has_worker" = 1 ] && echo " (any the worker imports are bundled and not served)"):"
+  elif [ "$build_step" = yes ]; then
     echo "The platform runs your build and serves only its dist/ output; if the build writes no dist/, $these $file_access:"
+  elif [ "$build_step" = unknown ]; then
+    echo "If the build serves the project folder, $these $file_access (any the worker imports are bundled and not served):"
   else
     echo "With no build step, $these $file_access (any the worker imports are bundled and not served):"
   fi
@@ -739,12 +787,13 @@ _template_api() {
     base="${base:-$API_BASE}"
   fi
   base="${base%/}"
-  if ! result=$(curl -s --max-time 30 "$base/api/v1/templates$path" -w $'\n%{http_code}' 2>/dev/null); then
+  if ! result=$(curl -s --max-time 30 -H "User-Agent: vibe-cli/$CLI_VERSION" "$base/api/v1/templates$path" -w $'\n%{http_code}' 2>/dev/null); then
     echo "Error: could not fetch templates from $base (network error). Check your connection and retry." >&2
     return 1
   fi
   status="${result##*$'\n'}"
   if [ "$status" != "200" ]; then
+    _print_cli_update "${result%$'\n'*}" || true
     echo "Error: Template request failed (HTTP $status). Run 'vibe templates' to list templates." >&2
     return 1
   fi
@@ -838,8 +887,7 @@ cmd_init() {
   done
 
   if [ -z "$slug" ]; then
-    echo "Usage: vibe init [--template <name>] <slug> [--title \"My App\"] [--storage kv|sql] [--visibility private] [--adopt]"
-    echo "Shared with you? vibe connect <owner>/<slug>"
+    _print_command_help init
     exit 1
   fi
   # owner/slug names someone else's vibe. Vibe slugs are per owner and the CLI
@@ -988,7 +1036,7 @@ cmd_init() {
         existing=$(_api GET "/api/v1/vibes/$USER_SLUG/$slug")
         echo "Slug '$slug' already exists. Fetching existing config..." >&2
         echo "$existing" | jq '.vibe // . | {title, storageType, visibility, interactionPolicy}' | _clean_on_terminal
-        echo "To use it from this folder: vibe init $slug --adopt   (or pick a new slug)" >&2
+        echo "Run 'vibe init $slug --adopt' to link this folder (add --template <name> to start from a template's files), or pick a new slug." >&2
         exit 2
       else
         if _is_entitlement_error "$RESULT" 2>/dev/null; then
@@ -1120,10 +1168,12 @@ cmd_source() {
       sleep "$retry_after"
     done
     if [ "$http_status" = "401" ]; then
+      _print_cli_update "$(cat "$out" 2>/dev/null)" || true
       rm -f "$out" "$hdrs"
       _login_expired || exit 1
     fi
     if [ "$http_status" = "429" ]; then
+      _print_cli_update "$(cat "$out" 2>/dev/null)" || true
       rm -f "$out" "$hdrs"
       if [[ "$retry_after" =~ ^[0-9]+$ ]]; then echo "Too many requests; try again in $retry_after second$([ "$retry_after" = 1 ] || echo s)." >&2; else echo "Too many requests; try again later." >&2; fi
       exit 1
@@ -1209,6 +1259,24 @@ _vibeignore_regex() {
   if [ "$directory" = 1 ]; then VIBE_IGNORE_REGEX+='/'; else VIBE_IGNORE_REGEX+='(/|$)'; fi
 }
 
+# The paths in JSON array file $1 that JSON array file $2 does not hold. Through
+# an object, since jq's array subtraction is quadratic, and from files, since a
+# large project's lists pass the argument size limit.
+_json_minus() {
+  jq -cn --slurpfile a "$1" --slurpfile b "$2" '($b[0] | map({key: ., value: true}) | from_entries) as $drop | $a[0] | map(select($drop[.] | not))'
+}
+
+# MD5 of stdin, as R2 reports it in a stored file's etag.
+_md5() {
+  local out
+  if command -v md5sum >/dev/null 2>&1; then out=$(md5sum | cut -c1-32)
+  elif command -v md5 >/dev/null 2>&1; then out=$(md5 -q)
+  elif command -v openssl >/dev/null 2>&1; then out=$(openssl dgst -md5 -r | cut -c1-32)
+  else return 1; fi
+  [[ "$out" =~ ^[0-9a-f]{32}$ ]] || return 1
+  printf '%s' "$out"
+}
+
 # sha256 hex of stdin, with whichever tool the machine has; fails (no output)
 # when none can, so a caller never records an empty digest.
 _sha256() {
@@ -1221,20 +1289,89 @@ _sha256() {
   printf '%s' "$out"
 }
 
+# Keep path and content type pairs in find order. The caller owns count,
+# ignored_count and ignored_names for preview's progress report.
+_collect_local_files() {
+  local work="$1" FILE REL CT
+  _vibeignore_load
+  while IFS= read -r -d '' FILE; do
+    REL="${FILE#./}"
+    if _vibeignore_is_ignored "$REL"; then
+      ignored_count=$((ignored_count + 1))
+      if [ "$ignored_count" -le 5 ]; then ignored_names+="${ignored_names:+, }$REL"; fi
+      continue
+    fi
+    case "$REL" in
+      *.html) CT="text/html" ;; *.ts) CT="text/typescript" ;; *.js) CT="application/javascript" ;;
+      *.json) CT="application/json" ;; *.vue) CT="text/x-vue" ;; *.css) CT="text/css" ;;
+      *.svg) CT="image/svg+xml" ;; *.png) CT="image/png" ;; *.lock) CT="application/octet-stream" ;;
+      *) CT="application/octet-stream" ;;
+    esac
+    printf '%s\0%s\0' "$REL" "$CT"
+    count=$((count + 1))
+  done < <(find . \( -name node_modules -o -name .git -o -path './dist' -o -path './.vibe-coded' \) -prune -o -type f -print0) > "$work/files"
+}
+
+# The digests and payload use the same bytes so an edit during preparation
+# still reads as a change at publish. Publish needs only the sha256 rows.
+_prepare_with_node() {
+  command -v node >/dev/null 2>&1 || return 1
+  node - "$1" "$2" >/dev/null 2>&1 <<'NODE' || return 1
+const fs = require('node:fs');
+const { createHash } = require('node:crypto');
+const [work, mode] = process.argv.slice(2);
+// Preserve the original path bytes even on filesystems allowing non-UTF-8 names.
+const fields = fs.readFileSync(work + '/files', 'latin1').split('\0');
+const keys = fs.openSync(work + '/keys', 'w');
+const hashes = fs.openSync(work + '/hashes', 'w');
+const local = mode === 'hashes' ? null : fs.openSync(work + '/local', 'w');
+for (let i = 0; i < fields.length - 1; i += 2) {
+  const path = Buffer.from(fields[i], 'latin1');
+  let name = path.toString('utf8');
+  // jq and Node group some malformed sequences into different numbers of U+FFFD.
+  if (name.includes('\ufffd') && !Buffer.from(name).equals(path)) {
+    name = require('node:child_process').execFileSync('jq', ['-Rsj', '.'], { input: path, encoding: 'utf8' });
+  }
+  // awk compares keys byte for byte with jq's tojson, which also escapes DEL.
+  const key = JSON.stringify(name).replace(/\x7f/g, '\\u007f');
+  fs.writeFileSync(keys, key + '\n');
+  const bytes = fs.readFileSync(path);
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  fs.writeFileSync(hashes, `${key}:"${sha}"\n`);
+  if (local === null) continue;
+  const md5 = mode === 'off' ? '' : createHash('md5').update(bytes).digest('hex');
+  fs.writeFileSync(local, `${key}\t${md5}\t{"content":"${bytes.toString('base64')}","contentType":"${fields[i + 1]}"}\n`);
+}
+fs.closeSync(keys);
+fs.closeSync(hashes);
+if (local !== null) fs.closeSync(local);
+NODE
+  [ -f "$1/keys" ] && [ -f "$1/hashes" ] && { [ "$2" = hashes ] || [ -f "$1/local" ]; }
+}
+
+_hashes_json() {
+  printf '{'
+  paste -sd, "$1" || return 1
+  printf '}'
+}
+
 # JSON map of every file preview would upload to the sha256 of its content on
 # disk now: what publish compares with the digests the last preview recorded.
-_local_file_hashes() {
-  local file rel digest
-  _vibeignore_load
-  while IFS= read -r -d '' file; do
-    rel="${file#./}"
-    case "$rel" in .vibe-coded.json|.vibe-coded.json.*) continue ;; esac
-    _vibeignore_is_ignored "$rel" && continue
-    digest=$(_sha256 < "$file") || { echo "Error: cannot compute a sha256 digest of $rel (no shasum, sha256sum or openssl)." >&2; return 1; }
-    printf '%s\t%s\n' "$rel" "$digest"
-  done < <(find . \( -name node_modules -o -name .git -o -path './dist' -o -path './.vibe-coded' \) -prune -o -type f -print0) \
-    | jq -Rn '[inputs | split("\t") | {key: .[0], value: .[1]}] | from_entries'
-}
+_local_file_hashes() (
+  set -e
+  local work count=0 ignored_count=0 ignored_names="" rel ct key digest
+  work=$(mktemp -d "${TMPDIR:-/tmp}/vibe-hashes.XXXXXX" 2>/dev/null) || { _tmpfile_error; return 1; }
+  trap "rm -rf $(printf '%q' "$work")" EXIT
+  _collect_local_files "$work"
+  if ! _prepare_with_node "$work" hashes; then
+    while IFS= read -r -d '' rel && IFS= read -r -d '' ct; do
+      key=$(printf '%s' "$rel" | jq -Rs '.') || return 1
+      digest=$(_sha256 < "./$rel") || { echo "Error: cannot compute a sha256 digest of $rel (no shasum, sha256sum or openssl)." >&2; return 1; }
+      printf '%s:"%s"\n' "$key" "$digest"
+    done < "$work/files" > "$work/hashes"
+  fi
+  _hashes_json "$work/hashes" | jq .
+)
 
 _vibeignore_load() {
   VIBE_IGNORE_PATTERNS=()
@@ -1281,6 +1418,119 @@ _vibeignore_is_ignored() {
     i=$((i + 1))
   done
   return "$ignored"
+}
+
+# One upload request's share of a large push: few enough files and bytes for
+# the platform to receive and write them within one request's write time,
+# which also covers sending the request body, and deletions within its limit
+# of 1,000 operations per request.
+PREVIEW_PART_FILES=200
+PREVIEW_PART_BYTES=4000000
+PREVIEW_PART_DELETES=800
+# BUILD_CHANNEL_BUDGET.staticWrites in src/config/build-budget.ts.
+PREVIEW_MAX_SERVED_FILES=5000
+
+# What a refused upload request means: _api has already said why (network
+# error or expired login). Two buckets answer 429 here: the per-minute request
+# limit (seconds to wait) and the hourly upload allowance (minutes); the
+# message names the one the wait time implies. PREVIEW_SAVED is 1 once a
+# request of this push saved or deleted a file. Arg: the answer.
+_preview_upload_refused() {
+  local result="$1" saved="No files were saved; no build was started."
+  if [ "${PREVIEW_SAVED:-0}" = 1 ]; then saved="Some changes were saved; no build was started. Running vibe preview again sends only what the platform does not hold."; fi
+  if [[ "$result" == __rate_limited* ]]; then
+    local wait_s="${result#__rate_limited }" scope allowance
+    scope="${wait_s#* }"; wait_s="${wait_s%% *}"
+    case "$scope" in
+      address) allowance="this network address has used its 30 uploads this hour, shared by every account using it; vibe status --plan shows this account's own count" ;;
+      account) allowance="this account has used its 30 uploads this hour" ;;
+      *) allowance="30 uploads an hour per account and address" ;;
+    esac
+    if [[ "$wait_s" =~ ^[0-9]+$ ]] && [ "$wait_s" -gt 60 ]; then
+      echo "That is the source-upload allowance ($allowance), separate from the build allowance. $saved Keep iterating with \`vibe dev\` meanwhile." >&2
+    else
+      echo "That is the per-minute request limit, not the build or upload allowance. $saved Run vibe preview again after the wait." >&2
+    fi
+  elif [ "${PREVIEW_SAVED:-0}" = 1 ]; then
+    echo "$saved" >&2
+  fi
+}
+
+# Adds the paths an upload answer reports saved to the manifest's
+# uploadedPaths, so a push cut off partway still owns the files it saved: a
+# later preview prunes them when they are gone locally instead of keeping them
+# as another client's. Sets PREVIEW_SAVED once any file is saved or deleted.
+# Returns 1 when the manifest cannot be written. Args: the answer, the work folder.
+_preview_record_saved() {
+  if printf '%s' "$1" | jq -e '(.deleted | type) == "array" and (.deleted | length) > 0' >/dev/null 2>&1; then PREVIEW_SAVED=1; fi
+  printf '%s' "$1" | jq -c '[.uploaded // [] | if type == "array" then .[] else empty end | strings]' > "$2/saved.json" 2>/dev/null || return 0
+  [ "$(jq 'length' "$2/saved.json")" -gt 0 ] || return 0
+  PREVIEW_SAVED=1
+  local manifest_tmp
+  manifest_tmp=$(mktemp .vibe-coded.json.XXXXXX) || return 1
+  if jq --slurpfile saved "$2/saved.json" '.uploadedPaths = (((.uploadedPaths // []) + $saved[0]) | unique)' .vibe-coded.json > "$manifest_tmp" \
+    && mv "$manifest_tmp" .vibe-coded.json; then return 0; fi
+  rm -f "$manifest_tmp"
+  return 1
+}
+
+# Sends one upload request and sets UPLOAD to the platform's answer. Args: the
+# payload file; 1 for a part (?partial=true), which starts no build; the work
+# folder. A request whose
+# only errors are files it ran out of time to write is sent again with just
+# those files (its deletions too, which the platform skipped) while each
+# attempt saves more. A refused or failed request removes the work folder and
+# ends the command.
+_preview_send() {
+  local payload="$1" partial="$2" work="$3" path="/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/source" missing last_missing=""
+  if [ "$partial" = 1 ]; then path+="?partial=true"; fi
+  while :; do
+    if ! UPLOAD=$(_api_wait_for_build POST "$path" --data-binary "@$payload"); then
+      rm -rf "$work"
+      _preview_upload_refused "$UPLOAD"
+      exit 1
+    fi
+    if ! _preview_record_saved "$UPLOAD" "$work"; then
+      rm -rf "$work"
+      echo "Error: could not record the uploaded files in .vibe-coded.json; stopped before sending more. Some changes were saved; no build was started. Run vibe preview again once the folder is writable." >&2
+      exit 1
+    fi
+    missing=$(printf '%s' "$UPLOAD" | jq -r 'if (.success == false) and ((.errors | length) > 0) and all(.errors[]; .reason == "out_of_time") then .errors | length else empty end' 2>/dev/null) || missing=""
+    if [ -n "$missing" ] && { [ -z "$last_missing" ] || [ "$missing" -lt "$last_missing" ]; }; then
+      echo "  $missing file(s) were not saved in the request's time; sending them again..."
+      last_missing="$missing"
+      printf '%s' "$UPLOAD" | jq -c '[.errors[].path]' > "$work/missing.json"
+      jq -c --slurpfile m "$work/missing.json" \
+        '($m[0] | map({key: ., value: true}) | from_entries) as $keep | .files |= with_entries(select($keep[.key]))' \
+        "$payload" > "$payload.next" && mv "$payload.next" "$payload"
+      continue
+    fi
+    break
+  done
+  if [ "$(printf '%s' "$UPLOAD" | jq -r '.success // false' 2>/dev/null)" != "true" ]; then
+    rm -rf "$work"
+    _preview_upload_refused ""
+    _check_success "$UPLOAD" "Upload"
+    exit 1
+  fi
+}
+
+# When a push leaves nothing to send, starts the build of what the vibe stores
+# (POST .../builds) and sets UPLOAD to an upload's answer: the trigger answers
+# the scheduler's status, which is "skipped" when that source is already built.
+_preview_build_stored() {
+  local work="$1" result
+  if ! result=$(_api_wait_for_build POST "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds" -d '{}'); then
+    rm -rf "$work"
+    _preview_upload_refused "$result"
+    exit 1
+  fi
+  if [ "$(printf '%s' "$result" | jq -r '.success // false' 2>/dev/null)" != "true" ]; then
+    rm -rf "$work"
+    _check_success "$result" "Build"
+    exit 1
+  fi
+  UPLOAD=$(printf '%s' "$result" | jq -c '{success: true, buildNotified: true, buildSkipped: (.status == "skipped")}')
 }
 
 cmd_preview() {
@@ -1331,114 +1581,116 @@ cmd_preview() {
 
   echo "Preparing $USER_SLUG/$VIBE_SLUG for preview..."
 
-  # Build JSON payload with base64-encoded files
-  PAYLOAD='{"files":{'
-  FIRST=true
-  local count=0 ignored_count=0 ignored_names="" uploaded_hashes='{' digest
-  _vibeignore_load
-  while IFS= read -r -d '' FILE; do
-    REL="${FILE#./}"
-    if _vibeignore_is_ignored "$REL"; then
-      ignored_count=$((ignored_count + 1))
-      if [ "$ignored_count" -le 5 ]; then ignored_names+="${ignored_names:+, }$REL"; fi
-      continue
-    fi
-    case "$REL" in
-      *.html) CT="text/html" ;; *.ts) CT="text/typescript" ;; *.js) CT="application/javascript" ;;
-      *.json) CT="application/json" ;; *.vue) CT="text/x-vue" ;; *.css) CT="text/css" ;;
-      *.svg) CT="image/svg+xml" ;; *.png) CT="image/png" ;; *.lock) CT="application/octet-stream" ;;
-      *) CT="application/octet-stream" ;;
-    esac
-    B64=$(base64 < "$FILE" | tr -d '\n')
-    # The digest is of the bytes going into the payload, so an edit made while
-    # the upload is prepared or sent still reads as a change at publish time.
-    digest=$(printf '%s' "$B64" | base64 --decode | _sha256) || { echo "Error: cannot compute a sha256 digest of $REL (no shasum, sha256sum or openssl)." >&2; exit 1; }
-    if [ "$FIRST" = true ]; then FIRST=false; else PAYLOAD+=','; uploaded_hashes+=','; fi
-    KEY=$(printf '%s' "$REL" | jq -Rs '.')
-    PAYLOAD+="$KEY:{\"content\":\"$B64\",\"contentType\":\"$CT\"}"
-    uploaded_hashes+="$KEY:\"$digest\""
-    count=$((count + 1))
-  done < <(find . \( -name node_modules -o -name .git -o -path './dist' -o -path './.vibe-coded' \) -prune -o -type f -print0)
+  # Work files: one line per local file (its path as JSON, the MD5 of its
+  # bytes, its payload entry), the remote listing, and the parts to send.
+  # Large lists stay in files: jq reads them there, never from its arguments.
+  local work
+  work=$(mktemp -d "${TMPDIR:-/tmp}/vibe-upload.XXXXXX" 2>/dev/null) || { _tmpfile_error; exit 1; }
+  local count=0 ignored_count=0 ignored_names=""
+  _collect_local_files "$work"
+  if ! _prepare_with_node "$work" "$prune_mode"; then
+    # A failed Node pass can leave partial rows in any of the work files.
+    : > "$work/local"
+    : > "$work/hashes"
+    local REL CT B64 KEY digest md5
+    while IFS= read -r -d '' REL && IFS= read -r -d '' CT; do
+      B64=$(base64 < "./$REL" | tr -d '\n')
+      # The digests are of the bytes going into the payload, so an edit made while
+      # the upload is prepared or sent still reads as a change at publish time.
+      printf '%s' "$B64" | base64 --decode > "$work/bytes"
+      digest=$(_sha256 < "$work/bytes") || { rm -rf "$work"; echo "Error: cannot compute a sha256 digest of $REL (no shasum, sha256sum or openssl)." >&2; exit 1; }
+      # Without an MD5 tool, or with --no-prune (no listing to compare), every file is sent.
+      md5=""
+      if [ "$prune_mode" != "off" ]; then md5=$(_md5 < "$work/bytes") || md5=""; fi
+      KEY=$(printf '%s' "$REL" | jq -Rs '.')
+      printf '%s\n' "$KEY"
+      printf '%s\t%s\t{"content":"%s","contentType":"%s"}\n' "$KEY" "$md5" "$B64" "$CT" >> "$work/local"
+      printf '%s:"%s"\n' "$KEY" "$digest" >> "$work/hashes"
+    done < "$work/files" > "$work/keys"
+  fi
+  jq -sc 'sort' "$work/keys" > "$work/local-paths.json"
   if [ "$ignored_count" -gt 0 ]; then
     if [ "$ignored_count" -gt 5 ]; then ignored_names+='…'; fi
     ignored_names=$(printf '%s' "$ignored_names" | jq -Rrs "$CLEAN_JQ"' clean_line')
     echo "Ignored $ignored_count file(s) (.vibeignore or defaults): $ignored_names"
   fi
-  PAYLOAD+='}}'
-  uploaded_hashes+='}'
-  LOCAL_PATHS=$(printf '%s' "$PAYLOAD" | jq -c '.files | keys')
+  _hashes_json "$work/hashes" > "$work/hashes.json"
 
-  # Mirror the local source tree remotely. The local manifest comes from the
-  # exact payload above, so pruning observes the same exclusions as uploading.
-  # Listing is validated and paginated before the single upload+prune mutation:
-  # ambiguity fails closed and cannot enqueue a stale upload-only build.
-  local prune_paths='[]'
+  # The remote listing, validated and paginated before anything is sent:
+  # ambiguity fails closed. Its paths decide what a prune removes, and each
+  # stored file's etag (the MD5 of its bytes) whether a local file is sent.
+  # With --no-prune it is not read, and every file is sent.
+  : > "$work/remote"
+  local cursor='' list_path list_result encoded_cursor
+  while [ "$prune_mode" != "off" ]; do
+    list_path="/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/source?limit=1000"
+    if [ -n "$cursor" ]; then
+      encoded_cursor=$(printf '%s' "$cursor" | jq -sRr @uri)
+      list_path+="&cursor=$encoded_cursor"
+    fi
+
+    if ! list_result=$(_api GET "$list_path"); then
+      rm -rf "$work"
+      echo "Error: could not read the remote file list. Nothing was uploaded; run vibe preview again." >&2
+      exit 1
+    fi
+    # A refused or failed request (5xx, timeout) is an error to report as
+    # such and retry, not a malformed listing.
+    if printf '%s' "$list_result" | jq -e '(.success == false) or (.error != null)' >/dev/null 2>&1; then
+      rm -rf "$work"
+      echo "Error: could not read the remote file list ($(printf '%s' "$list_result" | jq -r "$CLEAN_JQ"' .error // "server error" | clean' | head -c 200)). Nothing was uploaded; run vibe preview again." >&2
+      exit 1
+    fi
+    if ! printf '%s' "$list_result" | jq -e '
+      (.success == true) and
+      ((.files | type) == "array") and
+      ((.truncated | type) == "boolean") and
+      all(.files[]; ((type == "object") and ((.path | type) == "string"))) and
+      ((.truncated == false) or (((.cursor | type) == "string") and ((.cursor | length) > 0)))
+    ' >/dev/null 2>&1; then
+      rm -rf "$work"
+      echo "Error: Remote source listing was invalid; no files were pruned." >&2
+      exit 1
+    fi
+    printf '%s' "$list_result" | jq -r '.files[] | "\(.path | tojson)\t\(.etag // "" | tostring)"' >> "$work/remote"
+    if [ "$(printf '%s' "$list_result" | jq -r '.truncated')" != "true" ]; then
+      break
+    fi
+    cursor=$(printf '%s' "$list_result" | jq -r '.cursor')
+  done
+  cut -f1 "$work/remote" | jq -sc '.' > "$work/remote-paths.json"
+
+  # Mirror the local source tree remotely: remote files missing locally are
+  # pruned. The local paths are exactly those prepared above, so pruning
+  # observes the same exclusions as uploading.
+  echo '[]' > "$work/prune.json"
+  echo '[]' > "$work/kept.json"
+  local prune_count=0 kept_count=0
   if [ "$prune_mode" != "off" ]; then
-    local remote_paths='[]' cursor='' list_path list_result page_paths encoded_cursor
-    while true; do
-      list_path="/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/source?limit=1000"
-      if [ -n "$cursor" ]; then
-        encoded_cursor=$(printf '%s' "$cursor" | jq -sRr @uri)
-        list_path+="&cursor=$encoded_cursor"
-      fi
-
-      if ! list_result=$(_api GET "$list_path"); then
-        echo "Error: could not read the remote file list. Nothing was uploaded; run vibe preview again." >&2
-        exit 1
-      fi
-      # A refused or failed request (5xx, timeout) is an error to report as
-      # such and retry, not a malformed listing.
-      if printf '%s' "$list_result" | jq -e '(.success == false) or (.error != null)' >/dev/null 2>&1; then
-        echo "Error: could not read the remote file list ($(printf '%s' "$list_result" | jq -r "$CLEAN_JQ"' .error // "server error" | clean' | head -c 200)). Nothing was uploaded; run vibe preview again." >&2
-        exit 1
-      fi
-      if ! printf '%s' "$list_result" | jq -e '
-        (.success == true) and
-        ((.files | type) == "array") and
-        ((.truncated | type) == "boolean") and
-        all(.files[]; ((type == "object") and ((.path | type) == "string"))) and
-        ((.truncated == false) or (((.cursor | type) == "string") and ((.cursor | length) > 0)))
-      ' >/dev/null 2>&1; then
-        echo "Error: Remote source listing was invalid; no files were pruned." >&2
-        exit 1
-      fi
-
-      page_paths=$(printf '%s' "$list_result" | jq -c '[.files[].path]')
-      remote_paths=$(jq -cn \
-        --argjson current "$remote_paths" \
-        --argjson page "$page_paths" \
-        '$current + $page')
-      if [ "$(printf '%s' "$list_result" | jq -r '.truncated')" != "true" ]; then
-        break
-      fi
-      cursor=$(printf '%s' "$list_result" | jq -r '.cursor')
-    done
-
-    local prune_count remote_count
-    prune_paths=$(jq -cn \
-      --argjson localPaths "$LOCAL_PATHS" \
-      --argjson remotePaths "$remote_paths" \
-      '$remotePaths - $localPaths')
+    local remote_count
+    _json_minus "$work/remote-paths.json" "$work/local-paths.json" > "$work/stale.json"
+    cp "$work/stale.json" "$work/prune.json"
     if [ "$prune_mode" != "force" ]; then
-      local uploaded_paths kept_paths kept_count kept_display
-      uploaded_paths=$(jq -c '.uploadedPaths // []' .vibe-coded.json)
-      kept_paths=$(jq -cn --argjson stale "$prune_paths" --argjson uploaded "$uploaded_paths" '$stale - $uploaded')
-      kept_count=$(printf '%s' "$kept_paths" | jq 'length')
+      local kept_display
+      jq -c '.uploadedPaths // []' .vibe-coded.json > "$work/uploaded-paths.json"
+      _json_minus "$work/stale.json" "$work/uploaded-paths.json" > "$work/kept.json"
+      kept_count=$(jq 'length' "$work/kept.json")
       if [ "$kept_count" -gt 0 ]; then
         if ! jq -e 'has("uploadedPaths")' .vibe-coded.json >/dev/null; then
           echo "No upload history in this manifest; treating every remote file missing locally as never uploaded by this machine."
         fi
-        kept_display=$(printf '%s' "$kept_paths" | jq -r "$CLEAN_JQ"' .[0:5] | map(clean_line) | join(", ")')
+        kept_display=$(jq -r "$CLEAN_JQ"' .[0:5] | map(clean_line) | join(", ")' "$work/kept.json")
         echo "Kept $kept_count remote file(s) this machine never uploaded (another client added them): $kept_display. Re-run with --prune to remove them, or pull each into this folder with vibe source <path> > <path>."
       fi
-      prune_paths=$(jq -cn --argjson stale "$prune_paths" --argjson kept "$kept_paths" '$stale - $kept')
+      _json_minus "$work/stale.json" "$work/kept.json" > "$work/prune.json"
     fi
-    prune_count=$(printf '%s' "$prune_paths" | jq 'length')
-    remote_count=$(printf '%s' "$remote_paths" | jq 'length')
+    prune_count=$(jq 'length' "$work/prune.json")
+    remote_count=$(jq 'length' "$work/remote-paths.json")
 
     if [ "$prune_count" -gt 0 ]; then
       if [ "$prune_mode" != "force" ] && \
          { [ "$prune_count" -gt 20 ] || [ $((prune_count * 2)) -gt "$remote_count" ]; }; then
+        rm -rf "$work"
         echo "Error: Pruning would remove $prune_count of $remote_count remote source files." >&2
         echo "Re-run with 'vibe preview --prune' to confirm, or use --no-prune to keep them." >&2
         exit 1
@@ -1446,79 +1698,88 @@ cmd_preview() {
     fi
   fi
 
-  # The platform applies these stale-path deletions in the same source request,
-  # then computes one source hash and sends one build notification.
-  PAYLOAD="${PAYLOAD%?},\"deletePaths\":${prune_paths}}"
-
-  # Client-side size check (50MB decoded limit)
-  PAYLOAD_SIZE=${#PAYLOAD}
-  MAX_SIZE=$((70 * 1024 * 1024))  # ~70MB with base64 overhead ≈ 50MB decoded
-  if [ "$PAYLOAD_SIZE" -gt "$MAX_SIZE" ]; then
-    echo "Error: Payload too large ($(( PAYLOAD_SIZE / 1024 / 1024 ))MB). Max 50MB decoded." >&2
-    exit 1
+  # A retained dist/ selects the runner's output folder even without a build
+  # command. With --no-prune the entire remote tree is unknown.
+  local listed served_count build_step=no has_worker=0
+  listed=$(_served_files < "$work/local-paths.json")
+  if jq -e 'index("vibe.json") or index("package.json") or any(.[]; startswith("dist/"))' "$work/kept.json" >/dev/null; then
+    build_step=unknown
+  elif _has_build_step "$work/local-paths.json"; then
+    build_step=yes
   fi
-
-  # Use tempfile + --data-binary @file so payload bypasses ARG_MAX (macOS: 1MB)
-  TMP_PAYLOAD=$(_tmpfile vibe-upload) || exit 1
-  printf '%s' "$PAYLOAD" > "$TMP_PAYLOAD" || { rm -f "$TMP_PAYLOAD"; _tmpfile_error; exit 1; }
-  if ! UPLOAD=$(_api_wait_for_build POST "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/source" --data-binary "@$TMP_PAYLOAD"); then
-    rm -f "$TMP_PAYLOAD"
-    # _api has already said why (network error or expired login). A refused
-    # upload is the hourly upload allowance, separate from the build cap.
-    if [[ "$UPLOAD" == __rate_limited* ]]; then
-      # Two buckets answer 429 here: the per-minute request limit (seconds
-      # to wait) and the hourly upload allowance (minutes). Name the one the
-      # wait time implies.
-      local wait_s="${UPLOAD#__rate_limited }" scope allowance
-      scope="${wait_s#* }"; wait_s="${wait_s%% *}"
-      case "$scope" in
-        address) allowance="this network address has used its 30 uploads this hour, shared by every account using it; vibe status --plan shows this account's own count" ;;
-        account) allowance="this account has used its 30 uploads this hour" ;;
-        *) allowance="30 uploads an hour per account and address" ;;
-      esac
-      if [[ "$wait_s" =~ ^[0-9]+$ ]] && [ "$wait_s" -gt 60 ]; then
-        echo "That is the source-upload allowance ($allowance), separate from the build allowance. No files were saved; no build was started. Keep iterating with \`vibe dev\` meanwhile." >&2
-      else
-        echo "That is the per-minute request limit, not the build or upload allowance. No files were saved; no build was started. Run vibe preview again after the wait." >&2
-      fi
+  if jq -se 'add | index("worker.ts") or index("worker.js")' "$work/local-paths.json" "$work/kept.json" >/dev/null; then
+    has_worker=1
+  fi
+  if [ "$prune_mode" != off ] && [ "$build_step" = no ] && [ "$has_worker" = 0 ] && \
+     [ "$((count + kept_count))" -gt "$PREVIEW_MAX_SERVED_FILES" ]; then
+    served_count=$({ printf '%s\n' "$listed"; _served_files < "$work/kept.json"; } | jq -s 'add | unique | length')
+    if [ "$served_count" -gt "$PREVIEW_MAX_SERVED_FILES" ]; then
+      rm -rf "$work"
+      echo "Error: this folder would serve $served_count files; a build can serve at most $PREVIEW_MAX_SERVED_FILES. Nothing was uploaded. Serve fewer files (leave files out with .vibeignore), or add a build step that writes only what the site needs to dist/, and run vibe preview again." >&2
+      exit 1
     fi
-    exit 1
   fi
-  rm -f "$TMP_PAYLOAD"
-  _check_success "$UPLOAD" "Upload"
-  # Every local path is uploaded on each push; retained paths from other clients
-  # are deliberately excluded so future previews keep protecting them.
+
+  # The files to send: each local file the remote does not hold with the same
+  # MD5, in parts of at most PREVIEW_PART_FILES files and PREVIEW_PART_BYTES of
+  # base64, each part small enough for one request's write time.
+  local split part_count sent_count
+  split=$(awk -F'\t' -v dir="$work" -v max_files="$PREVIEW_PART_FILES" -v max_bytes="$PREVIEW_PART_BYTES" '
+    FILENAME == ARGV[1] { etag[$1] = $2; next }
+    $2 == "" || !($1 in etag) || etag[$1] != $2 {
+      entry = $1 ":" $3
+      if (parts == 0 || files >= max_files || bytes + length(entry) > max_bytes) {
+        if (parts) close(out)
+        parts++; out = dir "/part." parts; files = 0; bytes = 0
+      }
+      printf "%s%s", (files ? "," : ""), entry > out
+      files++; bytes += length(entry); sent++
+    }
+    END { print parts + 0, sent + 0 }' "$work/remote" "$work/local")
+  read -r part_count sent_count <<<"$split"
+  # Deletions go with the first requests, up to PREVIEW_PART_DELETES each, so
+  # a part is checked against the tree without the files it removes (the
+  # file limit, a file replaced by a folder of the same name). Nothing is
+  # built until the last request.
+  jq -c --argjson size "$PREVIEW_PART_DELETES" '[range(0; length; $size) as $i | .[$i:$i + $size]] | .[]' \
+    "$work/prune.json" > "$work/delete-parts"
+  local delete_parts requests k payload deletes
+  delete_parts=$(wc -l < "$work/delete-parts" | tr -d ' ')
+  requests=$(( part_count > delete_parts ? part_count : delete_parts ))
+  PREVIEW_SAVED=0
+  if [ "$requests" -eq 0 ]; then
+    # Nothing to send: the build trigger builds what is stored, or answers
+    # that it is already built.
+    _preview_build_stored "$work"
+  fi
+  # Every request but the last is a part (?partial=true): it saves files and
+  # removes stale ones but starts no build. The last request starts the build
+  # of everything stored.
+  for ((k = 1; k <= requests; k++)); do
+    payload="$work/request"
+    deletes=$(sed -n "${k}p" "$work/delete-parts")
+    { printf '{"files":{'; if [ "$k" -le "$part_count" ]; then cat "$work/part.$k"; fi; printf '},"deletePaths":%s}' "${deletes:-[]}"; } > "$payload"
+    if [ "$requests" -gt 1 ]; then echo "Sending part $k of $requests..."; fi
+    _preview_send "$payload" "$(( k < requests ))" "$work"
+  done
+  # Every local path is on the remote after each push; retained paths from
+  # other clients are deliberately excluded so future previews keep protecting them.
   local manifest_tmp
   manifest_tmp=$(mktemp .vibe-coded.json.XXXXXX)
-  jq --argjson paths "$LOCAL_PATHS" --argjson hashes "$uploaded_hashes" '.uploadedPaths = $paths | .uploadedHashes = $hashes' .vibe-coded.json > "$manifest_tmp"
+  jq --slurpfile paths "$work/local-paths.json" --slurpfile hashes "$work/hashes.json" '.uploadedPaths = $paths[0] | .uploadedHashes = $hashes[0]' .vibe-coded.json > "$manifest_tmp"
   mv "$manifest_tmp" .vibe-coded.json
-  # The upload contract (SKILL.md "What gets uploaded and served"): a local
-  # dist/ is never uploaded; a build that writes dist/ serves only that, and
-  # otherwise the uploaded files are served under the vibe's visibility.
-  # After the build, _print_served_files lists what can be served. It leaves
-  # out what the platform never serves: the root files
-  # isRootStaticFileExcluded names (src/utils/static-artifact-paths.ts:
-  # worker, package.json, lockfiles, vibe/wrangler/tsconfig/vite config, agent
-  # notes) and lockfiles at any depth (build-runner upload-artifacts.ts).
-  local listed
-  listed=$(printf '%s' "$LOCAL_PATHS" | jq -c '
-    def lockfile: test("(^|/)(bun\\.lockb|bun\\.lock|package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock)$");
-    def root_excluded:
-      (contains("/") | not) and (
-        (. as $f | ["worker.js","worker.ts","worker.mjs","worker.cjs","package.json",".vibe-coded.json","template.json","vibe.json"] | index($f))
-        or test("^tsconfig.*\\.json$") or test("^wrangler.*\\.(toml|jsonc?)$") or startswith("vite.config.")
-        or (ascii_downcase as $l | ["agents.md","claude.md","gemini.md","model.md","observations.md","spec.md","todo.md","notes.md","readme.md"] | index($l))
-        or (ascii_downcase | endswith("-model.md"))
-      );
-    map(select((lockfile or root_excluded) | not))')
+  local prune_paths
+  prune_paths=$(cat "$work/prune.json")
+  rm -rf "$work"
   echo "Uploaded $count files."
+  if [ "$sent_count" -lt "$count" ]; then echo "$((count - sent_count)) of them were already stored unchanged and were not sent again."; fi
   printf '%s' "$prune_paths" | jq -r "$CLEAN_JQ"' .[] | "Removed remote file: \(clean_line)"'
   MUTATION_RESULT="$UPLOAD"
 
   # Source unchanged → the scheduler skips the build; nothing to wait for.
   if [ "$(echo "$MUTATION_RESULT" | jq -r '.buildSkipped // false')" = "true" ]; then
     echo "Source unchanged — no new build needed."
-    _print_served_files "$(echo "$vibe_info" | jq -r '.vibe.previewBuildId // .previewBuildId // empty' 2>/dev/null)" "$listed" "$file_access"
+    _print_served_files "$(echo "$vibe_info" | jq -r '.vibe.previewBuildId // .previewBuildId // empty' 2>/dev/null)" "$listed" "$file_access" "$build_step" "$has_worker"
     _print_urls preview "${vibe_info:-}"
     _print_tool_count "$vibe_info" 1 preview
     _print_publish_guidance
@@ -1578,7 +1839,7 @@ cmd_preview() {
     if [ "$STATUS" = "succeeded" ]; then
       echo ""
       echo "Build succeeded!"
-      _print_served_files "$BUILD_ID" "$listed" "$file_access"
+      _print_served_files "$BUILD_ID" "$listed" "$file_access" "$build_step" "$has_worker"
       echo "The preview reaches every edge within about ten seconds; a fetch in that window may still show the previous build."
       _print_urls preview "${vibe_info:-}"
       # Surface the tool count here, not only in 'vibe status'. The lookup is
@@ -1637,8 +1898,9 @@ cmd_publish() {
     local changed changed_count
     local now_hashes
     now_hashes=$(_local_file_hashes) || exit 1
-    changed=$(jq -cn --argjson was "$(jq -c .uploadedHashes .vibe-coded.json)" --argjson now "$now_hashes" \
-      '[($now | keys[]) as $p | select($was[$p] != $now[$p]) | $p] + [($was | keys[]) as $p | select($now[$p] == null) | $p] | unique')
+    # Both maps reach jq through stdin and a file: a large project's maps pass the argument size limit.
+    changed=$(printf '%s' "$now_hashes" | jq -c --slurpfile manifest .vibe-coded.json \
+      '$manifest[0].uploadedHashes as $was | . as $now | [($now | keys[]) as $p | select($was[$p] != $now[$p]) | $p] + [($was | keys[]) as $p | select($now[$p] == null) | $p] | unique')
     changed_count=$(printf '%s' "$changed" | jq 'length')
     if [ "$changed_count" -gt 0 ]; then
       # While the platform's source is the one a preview failed on, it refuses
@@ -1962,44 +2224,68 @@ _no_build_error() {
   fi
 }
 
+# MCP_MAX_REQUEST_BYTES in src/services/mcp-types.ts.
+MCP_MAX_REQUEST_BYTES=65536
+CALL_USAGE="Usage: vibe call <tool> ['{\"arg\":\"value\"}' | @args.json | -] [--production]"
+
 # Call one MCP tool on the live vibe as the owner (same token as deploy), so an
 # agent can prove the published vibe works without a browser sign-in.
 cmd_call() {
-  local tool="" args="{}" env="preview"
+  local tool="" args="{}" env="preview" have_args=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --preview) env="preview"; shift ;;
       --production) env="production"; shift ;;
-      -*) echo "Unknown flag: $1. Usage: vibe call <tool> ['{\"arg\":\"value\"}'] [--production]" >&2; exit 1 ;;
+      -?*) echo "Unknown flag: $1. $CALL_USAGE" >&2; exit 1 ;;
       *)
-        if [ -z "$tool" ]; then tool="$1"; else args="$1"; fi
+        if [ -z "$tool" ]; then tool="$1"
+        elif [ "$have_args" = 0 ]; then args="$1"; have_args=1
+        else echo "$CALL_USAGE" >&2; exit 1; fi
         shift ;;
     esac
   done
-  if [ -z "$tool" ]; then
-    echo "Usage: vibe call <tool> ['{\"arg\":\"value\"}'] [--production]" >&2
+  if [ -z "$tool" ] || [ "$tool" = "-" ]; then
+    echo "$CALL_USAGE" >&2
     exit 1
   fi
-  if ! echo "$args" | jq -e 'type == "object"' >/dev/null 2>&1; then
-    echo "Error: arguments must be one JSON object of the tool's parameters, e.g. '{\"name\":\"value\"}'" >&2
+
+  # Keep the arguments and the assembled request out of jq and curl's command lines.
+  local version="2026-07-28" body_file body_bytes source=""
+  body_file=$(_tmpfile vibe-call) || exit 1
+  _remove_on_exit "$body_file"
+  local -a build_body=(jq -cjne --arg n "$tool" --arg v "$version" '
+    input as $a | select(($a | type) == "object" and isempty(inputs)) |
+    {jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $n, arguments: $a, _meta: {"io.modelcontextprotocol/protocolVersion": $v}}}')
+  if ! {
+    case "$args" in
+      @*) source=" in '${args#@}'"; "${build_body[@]}" < "${args#@}" ;;
+      -) source=" on stdin"; "${build_body[@]}" ;;
+      *) "${build_body[@]}" <<<"$args" ;;
+    esac
+  } > "$body_file" 2>/dev/null; then
+    echo "Error: arguments$source must be one JSON object of the tool's parameters, e.g. '{\"name\":\"value\"}'" >&2
     exit 1
   fi
+  body_bytes=$(wc -c < "$body_file" | tr -d ' ')
+  if [ "$body_bytes" -gt "$MCP_MAX_REQUEST_BYTES" ]; then
+    echo "Error: this call's request is $body_bytes bytes. A vibe's MCP endpoint accepts at most $MCP_MAX_REQUEST_BYTES bytes per request. Shorten the arguments or split the data across several calls." >&2
+    exit 1
+  fi
+  _update_notice || true
   _load_creds
   _load_manifest
-  local prefix="" version="2026-07-28"
   echo "→ $USER_SLUG/$VIBE_SLUG ($env)" >&2
-  [ "$env" = "preview" ] && prefix="p--"
   local url="https://$(_vibe_host "$env")/mcp"
-  local body raw response http_status payload
-  body=$(jq -cn --arg n "$tool" --argjson a "$args" --arg v "$version" \
-    '{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $n, arguments: $a, _meta: {"io.modelcontextprotocol/protocolVersion": $v}}}')
+  local raw response http_status payload
   response=$(curl -sS -K - -X POST "$url" \
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
     -H "MCP-Protocol-Version: $version" -H 'Mcp-Method: tools/call' -H "Mcp-Name: $tool" \
-    -d "$body" \
+    --data-binary "@$body_file" \
     -w $'\n%{http_code}' \
     <<<"header = \"Authorization: Bearer ${TOKEN}\"") \
     || { echo "Error: request to $url failed" >&2; exit 1; }
+  rm -f "$body_file"
+  _remove_on_exit ""
   http_status="${response##*$'\n'}"
   raw="${response%$'\n'*}"
   if [ "$http_status" = "401" ]; then
@@ -2799,13 +3085,13 @@ _store_token() {
   echo "Credentials saved for $user_slug (expires ${expires_at:-unknown})"
 
   local validate
-  validate=$(curl -s -K - "$API_BASE/api/v1/vibes" \
-    <<<"header = \"Authorization: Bearer ${token}\"" \
-    | jq -r '.success' 2>/dev/null)
-  if [ "$validate" = "true" ]; then
+  validate=$(curl -s -K - "$API_BASE/api/v1/vibes" -H "User-Agent: vibe-cli/$CLI_VERSION" \
+    <<<"header = \"Authorization: Bearer ${token}\"")
+  if [ "$(printf '%s' "$validate" | jq -r '.success' 2>/dev/null)" = "true" ]; then
     echo "Validated — API access working."
   else
     echo "Warning: validation call failed." >&2
+    _print_cli_update "$validate" || true
   fi
 
   local reconnect=""
@@ -2949,7 +3235,7 @@ _login_password() {
   unset PASSWORD
 
   curl -s -o "$resp" -c "$cookie_jar" -X POST "$API_BASE/auth/login" \
-    -H "Content-Type: application/json" --data @"$body"
+    -H "Content-Type: application/json" -H "User-Agent: vibe-cli/$CLI_VERSION" --data @"$body"
   rm -f "$body"
 
   local failure
@@ -2962,12 +3248,19 @@ _login_password() {
     return 1
   fi
 
-  curl -s -o "$resp" -b "$cookie_jar" "$API_BASE/auth/csrf"
+  curl -s -o "$resp" -b "$cookie_jar" -H "User-Agent: vibe-cli/$CLI_VERSION" "$API_BASE/auth/csrf"
   local csrf
   csrf=$(jq -r '.token' "$resp" 2>/dev/null)
+  if [ -z "$csrf" ] || [ "$csrf" = "null" ]; then
+    failure=$(jq -r "$CLEAN_JQ"' .error // "unknown" | clean' "$resp" 2>/dev/null)
+    rm -f "$resp" "$cookie_jar"
+    trap - INT TERM HUP
+    echo "Sign-in failed: $failure" >&2
+    return 1
+  fi
 
   curl -s -o "$resp" -b "$cookie_jar" -X POST "$API_BASE/auth/api-token" \
-    -H "X-CSRF-Token: $csrf" -H "Content-Type: application/json"
+    -H "X-CSRF-Token: $csrf" -H "Content-Type: application/json" -H "User-Agent: vibe-cli/$CLI_VERSION"
   rm -f "$cookie_jar"
 
   local token
@@ -3117,6 +3410,23 @@ cmd_secrets() {
       local name="${1:-}"
       if [ -z "$name" ]; then echo "Usage: vibe secrets update <NAME>" >&2; exit 1; fi
       _validate_secret_name "$name"
+
+      # As in create, listing is open on every plan. On Free, an empty
+      # update request returns the server's gate before the body is read.
+      local current_plan
+      if ! current_plan=$(_current_plan); then
+        exit 1
+      fi
+      if [ "$current_plan" = "free" ]; then
+        RESULT=$(_api PUT "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/secrets/$name" -d '{}')
+        _check_success "$RESULT" "vibe secrets update $name"
+        exit 1
+      fi
+
+      # Check the vibe and ownership before asking for sensitive input.
+      RESULT=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/secrets")
+      _check_success "$RESULT" "vibe secrets update $name"
+
       _read_secret_value "New value: "
       local body_file
       body_file=$(_tmpfile vibe-secret) || exit 1
@@ -3611,7 +3921,13 @@ cmd_dev() {
   fi
 
   if ! command -v node >/dev/null 2>&1; then
-    echo "Error: node not found. Install Node 18+ to use 'vibe dev'." >&2
+    echo "Error: node not found. Install Node 22.19 or newer to use 'vibe dev'." >&2
+    exit 1
+  fi
+  # The local runtime's Miniflare needs Node 22.19 or newer, and its HTTP client
+  # zlib's zstd decompression, which Node 23 has from 23.8.
+  if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major >= 24 || (major === 23 && minor >= 8) || (major === 22 && minor >= 19) ? 0 : 1)'; then
+    echo "Error: 'vibe dev' needs Node 22.19 or newer (23.8 or newer on Node 23); this is Node $(node -v). Install the current Node LTS (brew install node on macOS)." >&2
     exit 1
   fi
 
@@ -3678,9 +3994,20 @@ NODE
   # One install per version runs at a time: the <version>.lock directory is
   # held while npm runs, released on any exit, and a lock older than 10
   # minutes belongs to an install that was killed.
-  local skill_dir deps_dir lock waiting=""
+  local skill_dir deps_dir deps_key lock waiting=""
   skill_dir="$(_resolve_skill_dir)"
-  deps_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime/$CLI_VERSION"
+  deps_key="$CLI_VERSION"
+  # A released skill ships its runtime bundles built, and no RELEASES.md. A
+  # checkout of the platform repository (the skill folder holds RELEASES.md)
+  # builds them from its sources before each run; the build rewrites only a
+  # bundle that changed. Its packages install apart from the release of the
+  # same version, keyed by its package.json, so neither loads the other's.
+  if [ -f "$skill_dir/RELEASES.md" ] && [ -f "$skill_dir/../../scripts/build/sync-dev-runtime.mjs" ]; then
+    node "$skill_dir/../../scripts/build/sync-dev-runtime.mjs" \
+      || { echo "Error: could not build the local runtime from the platform sources; run bun install --frozen-lockfile in src first." >&2; exit 1; }
+    deps_key="$CLI_VERSION-checkout-$(cksum < "$skill_dir/package.json" | cut -d ' ' -f 1)"
+  fi
+  deps_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime/$deps_key"
   if [ ! -f "$deps_dir/installed" ]; then
     lock="$deps_dir.lock"
     mkdir -p "${deps_dir%/*}"
@@ -3781,7 +4108,7 @@ _print_command_help() {
   case "$command" in
     login) printf '%s\n' "Usage: vibe login [email] [--start|--finish]" "Sign in through the browser flow, or use the password fallback with an email." ;;
     logout) printf '%s\n' "Usage: vibe logout" "Remove local CLI credentials. To revoke the token everywhere, use Revoke all on the account page." ;;
-    init) printf '%s\n' "Usage: vibe init [--template <name>] <slug> [--title \"My App\"] [--storage kv|sql] [--visibility private] [--adopt]" "Create or adopt a vibe you own and write .vibe-coded.json." "For a vibe someone shared with you, vibe init <owner>/<slug> points you to: vibe connect <owner>/<slug>" ;;
+    init) printf '%s\n' "Usage: vibe init [--template <name>] <slug> [--title \"My App\"] [--storage kv|sql] [--visibility private] [--adopt]" "Create a vibe and write .vibe-coded.json. --adopt links this folder to a vibe you already own and works with --template <name> to copy the template's files." "For a vibe someone shared with you, vibe init <owner>/<slug> points you to: vibe connect <owner>/<slug>" ;;
     templates) printf '%s\n' "Usage: vibe templates" "List the runnable starter templates served by the platform." ;;
     list) printf '%s\n' "Usage: vibe list" "List your vibes; * marks the current folder's vibe. No manifest needed." ;;
     source) printf '%s\n' "Usage: vibe source [path]" "List deployed source paths, sizes and etags, or write a file's exact bytes to stdout. Uses .vibe-coded.json." ;;
@@ -3791,8 +4118,8 @@ _print_command_help() {
     status) printf '%s\n' "Usage: vibe status [--plan]" "Show live preview/production build IDs and recent build history." "--plan shows your plan instead: monthly calls, vibes, preview builds and source uploads used. No .vibe-coded.json needed." ;;
     urls) printf '%s\n' "Usage: vibe urls" "Print preview and production app/MCP endpoints." ;;
     fetch) printf '%s\n' "Usage: vibe fetch <path> [--production] [--headers|-i] [--method M] [--header 'K: V'] [--data <string|@file>]" "Fetch a deployed route as the owner, including from a private vibe. Targets the preview build; --production targets production. GET by default; --header is repeatable. Authorization and Cookie never reach the worker. For a machine endpoint, send a dedicated secret in X-Webhook-Token and check it against await env.VIBE_SECRETS.get('SYNC_TOKEN') in the worker; create it with vibe secrets create SYNC_TOKEN (Pro). Provider signature headers and X-Webhook-* are forwarded." "" "2xx and 3xx responses succeed. Redirects are not followed; 3xx prints the Location header when present." "--headers (-i) prints the status line and all response headers except cookies before the body." "The → owner/slug (env) line goes to stderr; stdout carries only the response." ;;
-    call) printf '%s\n' "Usage: vibe call <tool> ['{\"arg\":\"value\"}'] [--production]" "Call one live MCP tool as the owner and print its text result. Targets the preview build; --production targets production." "The → owner/slug (env) line goes to stderr; stdout carries only the result." ;;
-    sql) printf '%s\n' "Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write]" "Run one SQL statement on the vibe's own database as the owner (Pro or Pro+; after a downgrade to Free, reads and most DELETEs still run). Targets the preview database; --production the published one." "Read-only by default: only SELECT (or WITH ... SELECT) runs. --write runs INSERT, UPDATE, DELETE or REPLACE, and each write is recorded in an audit log. Schema changes (CREATE, ALTER, DROP, PRAGMA) are refused: make them in the worker's code." "List tables with vibe sql \"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'\" and a table's columns with vibe sql \"SELECT * FROM pragma_table_xinfo('notes')\" (PRAGMA statements are refused)." "Put values in --params for ? placeholders; numbers bind as numbers, so send a value for a TEXT column as a string (\"42\", not 42); pass a whole number past 9007199254740991 as a string." "Prints the column names, then each row, as JSON arrays on stdout, at most 1,000 rows and 1 MB; the summary goes to stderr." "It runs on the platform, not on vibe dev's local database: vibe dev seed <file.sql> applies SQL there." ;;
+    call) printf '%s\n' "$CALL_USAGE" "Pass one JSON object inline, from a file (@args.json), or from stdin (-)." "Call one live MCP tool as the owner and print its text result. Targets the preview build; --production targets production." "The → owner/slug (env) line goes to stderr; stdout carries only the result." ;;
+    sql) printf '%s\n' "Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write]" "Run one SQL statement on the vibe's own database as the owner (Pro or Pro+; after a downgrade to Free, reads and most DELETEs still run). Targets the preview database; --production the published one." "Read-only by default: only SELECT (or WITH ... SELECT) runs. --write runs INSERT, UPDATE, DELETE or REPLACE. Schema changes (CREATE, ALTER, DROP, PRAGMA) are refused: make them in the worker's code." "List tables with vibe sql \"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'\" and a table's columns with vibe sql \"SELECT * FROM pragma_table_xinfo('notes')\" (PRAGMA statements are refused)." "Put values in --params for ? placeholders; numbers bind as numbers, so send a value for a TEXT column as a string (\"42\", not 42); pass a whole number past 9007199254740991 as a string." "Prints the column names, then each row, as JSON arrays on stdout, at most 1,000 rows and 1 MB; the summary goes to stderr." "It runs on the platform, not on vibe dev's local database: vibe dev seed <file.sql> applies SQL there." ;;
     connect) printf '%s\n' "Usage: vibe connect [<owner>/<slug>] [--name N] [--oauth|--token] [--print|--revoke]" "Register or revoke a scoped MCP connection in Claude Code: this vibe, or <owner>/<slug> for a vibe shared with you." "--token registers it with a connection token$([ "$CONNECT_AUTH_DEFAULT" = token ] && echo " (the default)"); --oauth registers it with no token, and Claude Code signs in through your browser$([ "$CONNECT_AUTH_DEFAULT" = oauth ] && echo " (the default)")." "--print creates a real connection token and prints its command (with --oauth, only the command). Revoke it with: vibe connect [<owner>/<slug>] --revoke" ;;
     logs) printf '%s\n' "Usage: vibe logs [build-id]" "Show build logs only; defaults to the last build started from this machine; vibe logs <id> for another. Worker console output is not visible anywhere." ;;
     settings) printf '%s\n' "Usage: vibe settings [--title T] [--visibility private|unlisted|public] [--interaction public|public_read|authenticated|invite_only]" "View settings or update the title; exposure changes are web-only and exit non-zero." ;;
@@ -3871,7 +4198,7 @@ fi
 CLI_VERSION=$(jq -er '.version | select(type == "string" and length > 0)' "$(_resolve_skill_dir 2>/dev/null)/package.json" 2>/dev/null) || CLI_VERSION="unknown"
 
 case "${1:-help}" in
-  help|--help|-h|--version|-V|version) ;;
+  help|--help|-h|--version|-V|version|call) ;; # call checks for updates after validating the request size.
   *) _update_notice || true ;;
 esac
 
@@ -3907,7 +4234,7 @@ case "${1:-help}" in
     echo "Commands:"
     echo "  login [email] [--start|--finish]  Sign in (browser; or email + password)"
     echo "  logout                       Remove local credentials"
-    echo "  init <slug> [opts]           Create vibe (--template name, --storage kv|sql, --adopt)"
+    echo "  init <slug> [opts]           Create a vibe (--storage kv|sql). --adopt links this folder to a vibe you already own and works with --template <name>"
     echo "  templates                    List runnable starter templates"
     echo "  list                         List your vibes (marks the current folder's vibe)"
     echo "  source [path]                List deployed source or read a file's exact bytes"
@@ -3918,7 +4245,7 @@ case "${1:-help}" in
     echo "  status [--plan]              Show vibe info + recent builds (--plan: plan, calls, vibes, build allowance)"
     echo "  urls                         Show all endpoints (app, MCP)"
     echo "  fetch <path> [--production] [-i] [--method M] [--header 'K: V'] [--data D]  Fetch a preview route as the owner"
-    echo "  call <tool> [json] [--production]  Call one MCP tool on the preview build as you"
+    echo "  call <tool> [json | @args.json | -] [--production]  Call one MCP tool on the preview build as you"
     echo "  sql \"<statement>\" [--params json] [--production] [--write]  Query the vibe's SQL database (read-only unless --write)"
     echo "  connect [<owner>/<slug>] [--name N] [--print|--revoke]  Connect Claude Code to a vibe's tools (yours or shared)"
     echo "  logs [build-id]              Show build logs (the last build started from this machine if omitted)"

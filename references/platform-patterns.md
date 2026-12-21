@@ -9,7 +9,7 @@ Through MCP, get_vibe returns the manageUrl to give the owner; through the CLI, 
 Check private vibes as the owner with `vibe call` (MCP: `call_tool`) or `vibe fetch` (MCP: `fetch_page`).
 MCP clients use query_sql and execute_sql for SQL data and worker tools for files; they do not need a CLI, a local credentials file or vibe files.
 
-The platform answers CORS preflights before the worker; a vibe's page calls its own /api same-origin, while a page on another origin cannot call that API from a browser (server-to-server calls are unaffected).
+A vibe's page calls its own /api same-origin; the platform answers CORS preflights before the worker and allows only its own hosts and localhost. From a page on any other origin, a fetch that needs a preflight is refused; a simple GET or POST, a form included, arrives without the visitor's session (a top-level GET link or form keeps it), so it is treated as an anonymous caller and gets what the vibe's policy gives one, a refusal included, and the page's script reads the answer only if the response's CORS headers allow that origin: the worker's, or the platform's for its own hosts and localhost. Server-to-server calls are unaffected.
 
 ## Account allowances
 
@@ -17,7 +17,7 @@ What counts as an API call, and what the worker can connect to: [plan terms](pla
 
 `usage` reports account-wide key-value, SQL and file storage; SQL includes preview and production databases.
 Outbound `fetch`, outbound WebSocket and `EventSource` are allowed: 5 per request on Free, 20 on Pro, 50 on Pro+. Fetch follows redirects; each hop uses one slot. Builds refuse `cloudflare:sockets`, `node:net`/`net`, `node:tls`/`tls`, `node:module`/`module` (and `createRequire` through it) and non-literal dynamic `import()`, naming the file and line; this covers dependencies and emitted bundles. Default `node:process`/`process` imports work; builds reject process namespace/dynamic imports, `require`, star re-exports and named `getBuiltinModule` imports. A handler must send its first byte within 30 seconds or the platform answers 504. Work registered with `ctx.waitUntil` before returning runs for at most 30 seconds after the response is sent; work still running then is cancelled and its `catch` and `finally` blocks do not run. Its storage calls count against the same per-request budget (see `worker-template.md`). Inbound WebSocket upgrades are refused with HTTP 400.
-A vibe's source holds at most 10,000 files, and one source upload at most 1,000 (counting the paths it deletes). `vibe preview` uploads the whole project folder at once, so a CLI project holds at most 1,000 files; past that `vibe preview` saves nothing and names the count. `push_source` keeps the files it does not name, so through MCP a source grows to 10,000 in batches. One build serves at most 5,000 files and 500 MiB (from `dist/`, or from the project folder when there is no `dist/`); a build past either is refused with a message naming the cap.
+A vibe's source holds at most 10,000 files, and one source upload at most 1,000 (counting the paths it deletes). `vibe preview` sends only the files the vibe does not already hold byte for byte, in parts of at most 200, and starts one build once every part is saved; a push cut off partway leaves the build as it was, and the next `vibe preview` sends what is still missing. A re-sent file the vibe already holds is not written again. `push_source` keeps the files it does not name, so through MCP a source grows to 10,000 in batches. One build serves at most 5,000 files and 500 MiB (from `dist/`, or from the project folder when there is no `dist/`); a build past either is refused with a message naming the cap.
 Monthly calls include API calls, builds, storage operations and SQL rows read and written. Key-value, file and SQL calls share 500 storage operations per request on Free, 10,000 on paid plans (a read or SQL statement counts 1, a batch one per statement; a write, list or delete counts 10 per key) and are charged to monthly calls in the same proportion. Each preview build and each publish counts as about 2,222 calls on Free or 833 on Pro and Pro+ against the monthly allowance. Preview builds also count toward the hourly and daily build caps; publishing does not count toward these build caps.
 MCP `usage` returns the plan's call cost for each preview build or publish as `monthlyCalls.buildCallEquivalent`; `vibe status --plan` prints the same cost.
 At the monthly allowance, `usage` reports `monthlyCalls.paused: true` and `monthlyCalls.pauseMessage`; its text and `vibe status --plan` name the paused operations, UTC reset date, and how to upgrade or wait. `create_vibe` and `vibe init` include the same warning in their creation notes. Creation still uses a vibe slot; builds remain paused. No pause warning appears under the allowance. An unavailable ledger leaves the status unknown unless the existing budget verdict keeps the account paused.
@@ -84,9 +84,8 @@ try {
 Use `.prepare(...).run()` / `.all()`, `.first()` or `.batch()` for SQL; `.raw()`, `.exec()` and `.dump()` are refused, and each `prepare` takes one statement.
 
 To inspect stored data as the owner, run one SELECT with `query_sql`; to fix
-rows, run one INSERT, UPDATE, DELETE or REPLACE with `execute_sql`, which
-records each call in an audit log (`production: true` for the published
-database). Do this rather than adding an admin tool to the vibe, which anyone
+rows, run one INSERT, UPDATE, DELETE or REPLACE with `execute_sql`
+(`production: true` for the published database). Do this rather than adding an admin tool to the vibe, which anyone
 the vibe's access settings let in could call. Schema changes (CREATE, ALTER,
 DROP, PRAGMA) are refused: make those in the worker's code. When the account's
 storage is full, DELETE still runs, so it can free space. To list tables, run

@@ -1,6 +1,6 @@
 ---
 name: vibe-coded-ai
-version: 0.11.0
+version: 0.12.0
 description: Build, host, and connect vibes on vibe-coded.ai from your coding agent — data stores your AI reads and writes through MCP tools, or static and Vue web apps. Covers the whole lifecycle — scaffold, run locally, preview, publish, connect an AI client — plus settings, access, and secrets.
 allowed-tools:
   - Bash
@@ -87,7 +87,8 @@ or resend it from https://vibe-coded.ai/account (Resend verification email).
   clean up. Skip tools nobody will ask for.
 - **Descriptions are for the AI.** `@description` and `@param` are what it reads;
   say what the tool does and give example values. Optional params: `@param {number} [limit]`
-  (square brackets); `{?number}` means nullable, not optional.
+  (square brackets); `{?number}` means nullable, not optional. `{boolean}`, `{string[]}`
+  and `{object}` work too (the build warning for objects is advisory).
 - **Return what the next step needs:** writes return the saved record with its
   `id`; lists return newest first; errors are `{ success: false, error }` with a
   sentence the AI can act on.
@@ -173,14 +174,14 @@ settings. To use a vibe someone shared with you, run `vibe connect <owner>/<slug
 |---|---|
 | `login` | Sign in (browser flow, below) |
 | `logout` | Remove local credentials |
-| `init [--template T] <slug>` | Create a vibe and write `.vibe-coded.json`; `--adopt` reuses your existing slug |
+| `init [--template T] <slug>` | Create a vibe and write `.vibe-coded.json`. `--adopt` links this folder to a vibe you already own and works with `--template` |
 | `templates` | List templates |
 | `list` | List your vibes; marks the current folder's vibe |
 | `source [path]` | List deployed source paths, sizes and etags, or read a file's exact bytes |
 | `dev [--port N] [--reset]` | Run locally on `127.0.0.1:8787` with local key-value, SQL and file storage; `dev seed file.sql` loads local SQL |
 | `preview` | Upload, build, and deploy to the preview URL |
 | `publish` | Promote the preview to production |
-| `call <tool> ['{json}'] [--production]` | Call one tool as the owner (preview build; `--production` for production) |
+| `call <tool> ['{json}'] [--production]` | Call as the owner on preview by default (`@file.json` or `-` reads arguments from a file or stdin) |
 | `sql "<statement>" [--params json] [--production] [--write]` | Query the vibe's own SQL database as the owner; read-only unless `--write` (INSERT, UPDATE, DELETE, REPLACE); no schema changes |
 | `fetch <path> [--production] [--headers\|-i]` | Fetch a page or file from the preview build as the owner (`--production` for production); 2xx and 3xx succeed; redirects print Location without following it; `--headers` (`-i`) includes the status line and file-serving headers |
 | `connect [<owner>/<slug>] [--revoke]` | Connect Claude Code to a vibe (yours or one shared with you) |

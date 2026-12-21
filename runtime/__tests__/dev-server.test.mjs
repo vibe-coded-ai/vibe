@@ -33,8 +33,11 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
   mkdirSync(join(project, '.vibe-coded', 'dev'), { recursive: true });
   mkdirSync(stubBin);
   if (command === 'dev') {
-    const version = JSON.parse(readFileSync(resolve(RUNTIME_DIR, '../package.json'), 'utf8')).version;
-    const cache = join(home, '.cache/vibe-coded/dev-runtime', version);
+    // bin/vibe here is the repository's checkout, which installs under the
+    // version and the cksum of its package.json.
+    const manifest = readFileSync(resolve(RUNTIME_DIR, '../package.json'));
+    const key = `${JSON.parse(manifest).version}-checkout-${execFileSync('cksum', { input: manifest }).toString().split(' ')[0]}`;
+    const cache = join(home, '.cache/vibe-coded/dev-runtime', key);
     mkdirSync(cache, { recursive: true });
     writeFileSync(join(cache, 'installed'), '');
     writeFileSync(join(stubBin, 'node'), '#!/usr/bin/env bash\nprintf "runtime\\t%s\\n" "$*" >> "$VIBE_TEST_LOG"\n', { mode: 0o755 });
@@ -371,6 +374,7 @@ function setupDevRuntime(depsDir = 'skill') {
     writeFileSync(join(packageDir, 'package.json'), JSON.stringify({ type: 'module', exports: './index.js' }));
   }
   writeFileSync(join(modules, 'miniflare', 'index.js'), `
+    export const convertV4MiniflareOptions = options => options;
     export class Miniflare {
       async dispatchFetch(url) {
         return new URL(url).pathname.startsWith('/files')
@@ -407,21 +411,26 @@ function setupDevRuntime(depsDir = 'skill') {
   `);
   writeFileSync(join(modules, 'esbuild', 'index.js'), `
     import { copyFileSync } from 'node:fs';
-    export async function build({ entryPoints, outfile }) { copyFileSync(entryPoints[0], outfile); }
+    export async function build({ entryPoints, outfile }) {
+      copyFileSync(entryPoints[0], outfile);
+      return { metafile: { inputs: { [entryPoints[0]]: {} } } };
+    }
   `);
   writeFileSync(join(modules, 'chokidar', 'index.js'), `
     import assert from 'node:assert/strict';
-    import { statSync, writeFileSync, unlinkSync } from 'node:fs';
+    import { existsSync, readFileSync, statSync, writeFileSync, unlinkSync } from 'node:fs';
     import { resolve } from 'node:path';
     export default { watch(paths, options) {
       const worker = resolve('worker.js');
       const stats = statSync(worker);
+      const original = existsSync('.vibeignore') ? readFileSync('.vibeignore') : null;
       assert.equal(options.ignored(worker, stats), false);
       writeFileSync('.vibeignore', 'worker.js\\n');
       assert.equal(options.ignored(worker, stats), true);
       writeFileSync('.vibeignore', '*.js\\n!worker.js\\n');
       assert.equal(options.ignored(worker, stats), false);
-      unlinkSync('.vibeignore');
+      if (original === null) unlinkSync('.vibeignore');
+      else writeFileSync('.vibeignore', original);
       return { on() { return this; }, async close() {} };
     } };
   `);
@@ -788,6 +797,7 @@ test('vibe dev drops Authorization, Cookie and unknown headers before the worker
   const { root, runtimeDir, project } = setupDevRuntime();
   // Miniflare stub that echoes the headers the worker would receive.
   writeFileSync(join(root, 'skill', 'node_modules', 'miniflare', 'index.js'), `
+    export const convertV4MiniflareOptions = options => options;
     export class Miniflare {
       async dispatchFetch(url, init) {
         return Response.json(Object.fromEntries(new Headers(init.headers)));
@@ -868,6 +878,152 @@ async function startDevServer(t, root, runtimeDir, project, env, args = []) {
   } };
 }
 
+function useRealEsbuild(modules) {
+  const platform = resolve(RUNTIME_DIR, '../../../src/package.json');
+  const esbuild = createRequire(existsSync(platform) ? platform : import.meta.url).resolve('esbuild');
+  writeFileSync(join(modules, 'esbuild/index.js'), `export { build } from ${JSON.stringify(pathToFileURL(esbuild).href)};`);
+  return { PATH: '/usr/bin:/bin' };
+}
+
+for (const bundler of ['bun', 'esbuild']) {
+  test(`vibe dev hides worker imports and refreshes them on reload with ${bundler}`, async (t) => {
+    if (bundler === 'bun' && spawnSync('bun', ['--version']).status !== 0) return t.skip('bun is unavailable');
+    const { root, runtimeDir, project, modules } = setupDevRuntime();
+    const env = bundler === 'esbuild' ? useRealEsbuild(modules) : {};
+    writeFileSync(join(modules, 'chokidar/index.js'), `
+      import { watch } from 'node:fs';
+      export default { watch: ([file]) => watch(file) };
+    `);
+    const worker = join(project, 'worker.js');
+    if (bundler === 'esbuild') mkdirSync(join(project, 'dist')); // A stray dist/ has no effect without a build step.
+    mkdirSync(join(project, 'lib'));
+    mkdirSync(join(project, 'api'));
+    writeFileSync(join(project, 'api/100%.js'), 'export function validate() { return "ok"; }');
+    writeFileSync(join(project, 'lib/validate.js'), 'export { validate } from "../api/100%.js";');
+    writeFileSync(worker, 'import { validate } from "./lib/validate.js"; export default { fetch() { return new Response(validate()); } };');
+    writeFileSync(join(project, 'index.html'), '<script type="module" src="/lib/validate.js"></script>');
+    const server = await startDevServer(t, root, runtimeDir, project, env);
+    if (!server) return;
+    const get = path => fetch(server.base + path);
+    for (const path of ['/lib/validate.js', '/lib/%76alidate.js', '//lib//validate.js', '/x%252f..%252flib%255cvalidate.js']) {
+      const response = await get(path);
+      assert.equal(response.status, 404, path);
+      assert.match(await response.text(), /lib\/validate\.js is bundled into the worker/, path);
+    }
+    for (const path of ['/%61pi/100%25.js', '//api/100%25.js']) {
+      const response = await get(path);
+      assert.equal(response.status, 404, path);
+      assert.match(await response.text(), /api\/100%\.js is bundled/, path);
+    }
+    assert.equal(await (await get('/api/100%25.js')).text(), 'not found'); // The worker stub answers this route.
+    assert.equal((await get('/lib/%xx')).status, 404);
+    assert.equal((await get('/index.html')).status, 200);
+    assert.equal((await get('/missing')).status, 200);
+
+    writeFileSync(worker, bundler === 'esbuild'
+      ? 'import page from "./index.html?raw" with { type: "text" }; export default { fetch() { return new Response(page); } };'
+      : 'export default { fetch() { return new Response("ok"); } };');
+    await t.waitFor(() => assert.match(server.output(), /↻ reloaded/), { timeout: 5000 });
+    assert.equal((await get('/lib/validate.js')).status, 200);
+    if (bundler === 'esbuild') {
+      assert.equal((await get('/index.html')).status, 404);
+      for (const path of ['/', '/missing']) assert.equal(await (await get(path)).text(), 'not found', path);
+    }
+    await server.stop();
+  });
+}
+
+test('vibe dev dispatches to the worker when it imports the implicit index', async (t) => {
+  if (!existsSync(resolve(RUNTIME_DIR, '../../../src/package.json'))) { t.skip('native runtime dependency lives in the platform repo'); return; }
+  const { root, runtimeDir, project, modules } = setupDevRuntime();
+  useRealMiniflare(modules);
+  writeFileSync(join(project, 'index.html'), '<h1>page</h1>');
+  writeFileSync(join(project, 'worker.js'), `
+    import page from './index.html' with { type: 'text' };
+    export default { fetch(request) {
+      return new URL(request.url).pathname === '/'
+        ? new Response('rendered ' + page)
+        : new Response('worker miss', { status: 404 });
+    } };
+  `);
+  const server = await startDevServer(t, root, runtimeDir, project, useRealEsbuild(modules));
+  if (!server) return;
+  const direct = await fetch(server.base + '/index.html');
+  assert.equal(direct.status, 404);
+  assert.match(await direct.text(), /index\.html is bundled into the worker/);
+  const home = await fetch(server.base + '/');
+  assert.equal(home.status, 200);
+  assert.equal(await home.text(), 'rendered <h1>page</h1>');
+  const missing = await fetch(server.base + '/missing');
+  assert.equal(missing.status, 404);
+  assert.equal(await missing.text(), 'worker miss');
+  await server.stop();
+});
+
+test('vibe dev gives the MCP subpath response for a worker import under /mcp/', async (t) => {
+  const { root, runtimeDir, project, modules } = setupDevRuntime();
+  mkdirSync(join(project, 'mcp'));
+  writeFileSync(join(project, 'mcp/helpers.js'), 'export const message = "ok";');
+  writeFileSync(join(project, 'worker.js'), 'import { message } from "./mcp/helpers.js"; export default { fetch() { return new Response(message); } };');
+  const server = await startDevServer(t, root, runtimeDir, project, useRealEsbuild(modules));
+  if (!server) return;
+  const response = await fetch(server.base + '/mcp/helpers.js');
+  assert.equal(response.status, 404);
+  assert.match(response.headers.get('content-type'), /application\/json/);
+  assert.deepEqual(await response.json(), { jsonrpc: '2.0', id: null, error: { code: -32600, message: MCP_SUBPATH_MESSAGE } });
+  await server.stop();
+});
+
+test('vibe dev rechecks dist and the build command without a worker rebuild', async (t) => {
+  const { root, runtimeDir, project, modules } = setupDevRuntime();
+  const dist = join(project, 'dist');
+  const config = join(project, 'vibe.json');
+  mkdirSync(dist);
+  writeFileSync(config, '{"build":"build"}');
+  writeFileSync(join(project, 'shared.js'), 'export const message = "ok";');
+  writeFileSync(join(project, 'worker.js'), 'import { message } from "./shared.js"; export default { fetch() { return new Response(message); } };');
+  const server = await startDevServer(t, root, runtimeDir, project, useRealEsbuild(modules));
+  if (!server) return;
+  const status = async () => (await fetch(server.base + '/shared.js')).status;
+  assert.equal(await status(), 200);
+  rmSync(dist, { recursive: true });
+  assert.equal(await status(), 404);
+  mkdirSync(dist);
+  assert.equal(await status(), 200);
+  writeFileSync(config, '{}');
+  assert.equal(await status(), 404);
+  writeFileSync(config, '{"build":"build"}');
+  assert.equal(await status(), 200);
+  await server.stop();
+});
+
+for (const [scenario, files, dist, status] of [
+  ['a Vite config alone', { 'vite.config.js': 'export default {};' }, false, 404],
+  ['a Vite entry and no build command', { 'index.html': '<script src="/main.ts"></script>' }, true, 404],
+  ['a Vite build without dist', { 'vite.config.js': '', 'package.json': '{"scripts":{"build":"vite build"}}' }, false, 404],
+  ['a Vite build and symlinked dist', { 'vite.config.js': '', 'vibe.json': '{"build":"vite build"}' }, 'symlink', 404],
+  ['empty build commands', { 'vibe.json': '{"build":""}', 'package.json': '{"scripts":{"build":""}}' }, true, 404],
+  ['an ignored build command', { '.vibeignore': 'vibe.json', 'vibe.json': '{"build":"build"}' }, true, 404],
+  ['a vibe build and dist', { 'vibe.json': '{"build":"build"}' }, true, 200],
+  ['a package build and dist', { 'package.json': '{"scripts":{"build":"vite build"}}' }, true, 200],
+  ['a truthy package script after an empty vibe build', { 'vibe.json': '{"build":""}', 'package.json': '{"scripts":{"build":true}}' }, true, 200],
+]) {
+  test(`vibe dev returns ${status} for a worker import with ${scenario}`, async (t) => {
+    const { root, runtimeDir, project, modules } = setupDevRuntime();
+    if (dist === 'symlink') symlinkSync(runtimeDir, join(project, 'dist'), 'dir');
+    else if (dist) mkdirSync(join(project, 'dist'));
+    for (const [name, content] of Object.entries(files)) writeFileSync(join(project, name), content);
+    writeFileSync(join(project, 'shared.js'), 'export const message = "ok";');
+    writeFileSync(join(project, 'worker.js'), 'import { message } from "./shared.js"; export default { fetch() { return new Response(message); } };');
+    const server = await startDevServer(t, root, runtimeDir, project, useRealEsbuild(modules));
+    if (!server) return;
+    const response = await fetch(server.base + '/shared.js');
+    assert.equal(response.status, status);
+    if (status === 404) assert.match(await response.text(), /shared\.js is bundled into the worker/);
+    await server.stop();
+  });
+}
+
 test('vibe dev loads miniflare, chokidar and esbuild from VIBE_DEV_DEPS, with nothing in the skill folder', async (t) => {
   const { root, runtimeDir, project, devDir } = setupDevRuntime('cache');
   assert.equal(existsSync(join(root, 'skill', 'node_modules')), false);
@@ -924,6 +1080,7 @@ for (const [plan, bound, lines] of [
     const optionsFile = join(root, 'miniflare-options.json');
     writeFileSync(join(modules, 'miniflare', 'index.js'), `
       import { writeFileSync } from 'node:fs';
+      export const convertV4MiniflareOptions = options => options;
       export class Miniflare {
         constructor(options) { this.options = options.workers?.[0] ?? options; writeFileSync(${JSON.stringify(optionsFile)}, JSON.stringify(options.workers?.[0] ?? options)); }
         async dispatchFetch() { return new Response('not found', { status: 404 }); }
@@ -956,6 +1113,7 @@ test('vibe dev --generation current (props) on an unknown plan names the next st
   const { root, runtimeDir, project, modules } = setupDevRuntime();
   try {
     writeFileSync(join(modules, 'miniflare', 'index.js'), `
+      export const convertV4MiniflareOptions = options => options;
       export class Miniflare { constructor() { console.log('Miniflare started'); } }
     `);
     const run = (extra) => spawnSync(process.execPath, [realpathSync(join(runtimeDir, 'dev-server.mjs')), '--generation', 'current'], {
@@ -984,6 +1142,7 @@ test('vibe dev seed on Free refuses before starting Miniflare: the deployed vibe
   const { root, runtimeDir, project, modules } = setupDevRuntime();
   try {
     writeFileSync(join(modules, 'miniflare', 'index.js'), `
+      export const convertV4MiniflareOptions = options => options;
       export class Miniflare { constructor() { console.log('Miniflare started'); } }
     `);
     writeFileSync(join(project, 'seed.sql'), 'CREATE TABLE t (id INTEGER);');
@@ -1040,6 +1199,7 @@ test('vibe dev refuses a worker with no default fetch handler before starting Mi
   try {
     cpSync(acornDir, join(modules, 'acorn'), { recursive: true });
     writeFileSync(join(modules, 'miniflare', 'index.js'), `
+      export const convertV4MiniflareOptions = options => options;
       export class Miniflare { constructor() { console.log('Miniflare started'); } }
     `);
     writeFileSync(join(project, 'worker.js'), '/** @mcp-expose */\nexport async function add_item(args, env) { return args; }\n');
@@ -1081,14 +1241,20 @@ test('vibe dev hides .dev.vars, .env files, its state folder and .vibeignore rul
   assert.equal(isIgnored(join(root, 'INDEX.html')), false, 'a served file stays served under another spelling');
 });
 
-test('vibe dev runs the worker with the compatibility flags production uses, so .dev.vars stays out of process.env', (t) => {
+test('vibe dev runs the worker with the compatibility date and flags production uses, so .dev.vars stays out of process.env', (t) => {
   const cfApi = resolve(RUNTIME_DIR, '../../../services/build-runner/src/utils/cf-api.ts');
   if (!existsSync(cfApi)) { t.skip('not running inside the platform repo'); return; }
   const production = JSON.parse(/VIBE_WORKER_COMPATIBILITY_FLAGS = (\[[^\]]*\])/.exec(readFileSync(cfApi, 'utf8'))[1].replaceAll("'", '"'));
   assert.ok(production.includes('disallow_importable_env'));
   const options = buildMfOptions('/tmp/dev', { vibeId: 1, vibeSlug: 'demo', userSlug: 'owner' }, { API_KEY: 'local' }, 8787, 'pro', 'props');
   assert.deepEqual(options.workers[0].compatibilityFlags, production);
+  assert.equal(options.workers[0].compatibilityDate, /compatibility_date: '([^']+)'/.exec(readFileSync(cfApi, 'utf8'))[1]);
   assert.deepEqual(Object.keys(options.workers[0].bindings).sort(), ['LOCAL_CONFIG', 'LOCAL_SECRETS']);
+  // The local outbound gateway runs at the production gateway's date, not the vibe's.
+  const gateway = readFileSync(resolve(RUNTIME_DIR, '../../../wrangler-outbound.toml'), 'utf8');
+  assert.equal(options.workers[1].name, 'vibe-outbound');
+  assert.equal(options.workers[1].compatibilityDate, /^compatibility_date = "([^"]+)"$/m.exec(gateway)[1]);
+  assert.equal(options.workers[1].compatibilityFlags, undefined);
 });
 
 test('vendored dispatch-header-policy.mjs is byte-identical to the platform copy', (t) => {
@@ -1920,14 +2086,14 @@ function useRealMiniflare(modules) {
   const canonicalPackage = resolve(RUNTIME_DIR, '../../../src/package.json');
   const entry = createRequire(canonicalPackage).resolve('miniflare');
   writeFileSync(join(modules, 'miniflare/index.js'), `
-    import { Miniflare as Native } from ${JSON.stringify(pathToFileURL(entry).href)};
+    import { Miniflare as Native, convertV4MiniflareOptions } from ${JSON.stringify(pathToFileURL(entry).href)};
+    export { convertV4MiniflareOptions };
+    const deny = { type: 'fetcher', handler: () => { throw new Error('Unexpected outbound request'); } };
+    const denyOutbound = options => ({ ...options, cf: false, workers: options.workers.map(worker =>
+      worker.config.name === 'vibe-outbound' ? { ...worker, dev: { ...worker.dev, outboundService: deny } } : worker) });
     export class Miniflare extends Native {
-      constructor(options) {
-        const deny = () => { throw new Error('Unexpected outbound request'); };
-        super(options.workers ? { ...options, workers: options.workers.map(worker =>
-          worker.name === 'vibe-outbound' ? { ...worker, outboundService: deny } : worker) }
-          : { ...options, outboundService: deny });
-      }
+      constructor(options) { super(denyOutbound(options)); }
+      setOptions(options) { return super.setOptions(denyOutbound(options)); }
     }
   `);
 }
@@ -1982,7 +2148,7 @@ test('vibe dev props outbound parity', async (t) => {
         `(name = ${JSON.stringify(path.slice(dir.length + 1))}, esModule = embed ${JSON.stringify(path.slice(root.length + 1))})`);
       const bindings = Object.entries(worker.bindings).map(([name, value]) =>
         `(name = ${JSON.stringify(name)}, ${typeof value === 'string' ? 'text' : 'json'} = ${JSON.stringify(typeof value === 'string' ? value : JSON.stringify(value))})`);
-      services.push(`(name = "${worker.name}", worker = (compatibilityDate = "2026-01-11", compatibilityFlags = ["nodejs_compat"],
+      services.push(`(name = "${worker.name}", worker = (compatibilityDate = "${worker.compatibilityDate}", compatibilityFlags = ${JSON.stringify(worker.compatibilityFlags ?? [])},
         modules = [${modules}], bindings = [${bindings}], globalOutbound = "${worker.outboundService ?? 'upstream'}"))`);
     }
   }
@@ -2248,6 +2414,12 @@ test('props local storage round-trips R2, metadata, allocation, D1 batches and s
   assert.deepEqual(await (await fetch(restarted.base + '/api/read')).json(), {
     kv: { answer: 42 }, file: 'file bytes', count: 2, ids: { startId: 102, count: 1 },
   });
+  // The file is served under /files only; Miniflare's own public R2 route is not on the dev origin.
+  assert.equal(await (await fetch(restarted.base + '/files/folder/item')).text(), 'file bytes');
+  for (const key of ['vibes-preview/1/folder/item', 'vibes/1/folder/item']) {
+    const response = await fetch(`${restarted.base}/cdn-cgi/local/r2/public/VIBE_R2/${key}`);
+    assert.deepEqual([response.status, await response.text()], [404, 'Not found'], key);
+  }
   await restarted.stop();
 });
 

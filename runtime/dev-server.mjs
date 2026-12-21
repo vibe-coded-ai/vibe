@@ -21,8 +21,8 @@
 
 import { createServer as createNetServer } from 'node:net';
 import { createServer } from 'node:http';
-import { readFileSync, existsSync, rmSync, mkdirSync, copyFileSync, writeFileSync, statSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve, extname, relative, sep } from 'node:path';
+import { readFileSync, existsSync, rmSync, mkdirSync, copyFileSync, writeFileSync, statSync, lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve, extname, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
@@ -32,7 +32,7 @@ import { isForwardableHeader, BLOCKED_RESPONSE_HEADERS } from './dispatch-header
 import { extractToolsWithWarnings } from './mcp-tools.mjs';
 import { safeR2Key, vibeR2Prefix } from './r2-keys.js';
 import { getContentType } from './static-content-types.mjs';
-import { isRootStaticFileExcluded } from './static-artifact-paths.js';
+import { isRootStaticFileExcluded, normalizeManifestPath } from './static-artifact-paths.js';
 import { DISPATCH_COMPUTE_LIMITS } from './outbound-worker.js';
 
 export { extractTools, extractToolsWithWarnings } from './mcp-tools.mjs';
@@ -64,9 +64,10 @@ async function importDep(name) {
 
 async function loadDeps() {
   try {
-    const { Miniflare } = await importDep('miniflare');
+    const { Miniflare, convertV4MiniflareOptions } = await importDep('miniflare');
+    if (typeof convertV4MiniflareOptions !== 'function') throw new Error('the installed miniflare is older than 5');
     const chokidar = (await importDep('chokidar')).default;
-    return { Miniflare, chokidar };
+    return { Miniflare, convertV4MiniflareOptions, chokidar };
   } catch (err) {
     console.error(
       `Error: local dev dependencies could not be loaded from ${DEPS_DIR}.\n` +
@@ -172,16 +173,39 @@ function hasBun() {
   catch { return false; }
 }
 
+// The local bundle runs in the project itself, without the runner's staging tree.
+function readWorkerSourcePaths(metafile) {
+  if (!metafile?.inputs || typeof metafile.inputs !== 'object') {
+    throw new Error('Failed to inspect worker bundle: bundler metafile has no inputs');
+  }
+  const sources = new Map();
+  for (const key of Object.keys(metafile.inputs)) {
+    // A bundler can retain a query or fragment on the input name.
+    for (const input of new Set([key, key.replace(/[?#].*$/, '')])) {
+      let real;
+      try { real = realpathSync.native(resolve(input)); } catch { continue; }
+      const path = relative('.', real).replaceAll('\\', '/');
+      if (!path || path === '..' || path.startsWith('../') || isAbsolute(path) || path.split('/').includes('node_modules')) continue;
+      // Manifest matching accepts both literal file names and their decoded form.
+      sources.set(path, path);
+      const decoded = normalizeManifestPath(path);
+      if (decoded !== null) sources.set(decoded, path);
+    }
+  }
+  return sources;
+}
+
 async function bundleWorker(entry, outFile) {
   // Production uses `bun build --target=browser --format=esm --minify`. Locally
   // we drop --minify (identical semantics, readable stack traces) and inline a
   // sourcemap for debugging.
   if (hasBun()) {
+    const metafile = join(dirname(outFile), 'worker-meta.json');
     execFileSync('bun', [
       'build', entry, `--outfile=${outFile}`,
-      '--target=browser', '--format=esm', '--sourcemap=inline',
+      '--target=browser', '--format=esm', '--sourcemap=inline', `--metafile=${metafile}`,
     ], { stdio: 'inherit' });
-    return;
+    return readWorkerSourcePaths(JSON.parse(readFileSync(metafile, 'utf8')));
   }
   let esbuild;
   try { esbuild = await importDep('esbuild'); }
@@ -189,10 +213,11 @@ async function bundleWorker(entry, outFile) {
     console.error(`Error: need either 'bun' on PATH or esbuild in ${DEPS_DIR}; vibe dev installs it.`);
     process.exit(1);
   }
-  await esbuild.build({
-    entryPoints: [entry], outfile: outFile, bundle: true,
+  const { metafile } = await esbuild.build({
+    entryPoints: [entry], outfile: outFile, bundle: true, metafile: true,
     format: 'esm', platform: 'browser', target: 'esnext', sourcemap: 'inline',
   });
+  return readWorkerSourcePaths(metafile);
 }
 
 // ── Default fetch handler (the build runner refuses the same bundles) ─────────
@@ -283,19 +308,16 @@ export function buildMfOptions(devDir, manifest, secrets, port, plan = 'unknown'
       { type: 'ESModule', path: join(devDir, '_client-adapter.js') },
       { type: 'ESModule', path: join(devDir, 'worker.js') },
     ],
-    compatibilityDate: '2026-04-21', // pin to cf-api.ts
+    compatibilityDate: '2026-12-01', // pin to cf-api.ts
     // As cf-api.ts: disallow_importable_env keeps bindings out of process.env and
     // `cloudflare:workers`, so .dev.vars reaches author code only through VIBE_SECRETS.
-    compatibilityFlags: ['nodejs_compat', 'disallow_importable_env'],
+    compatibilityFlags: ['disallow_importable_env'],
     // Dispatch is in-process (mf.dispatchFetch); Miniflare's own server is unused.
     // Bind loopback on a random free port so it never collides with our http port.
     host: '127.0.0.1',
     port: 0,
     kvNamespaces: { VIBE_STORAGE: 'VIBE_STORAGE' },
     ...sqlAndFiles,
-    kvPersist: join(devDir, 'kv'),
-    d1Persist: join(devDir, 'd1'),
-    r2Persist: join(devDir, 'r2'),
     bindings: {
       VIBE_ID: manifest.vibeId,
       VIBE_SLUG: manifest.vibeSlug,
@@ -307,23 +329,22 @@ export function buildMfOptions(devDir, manifest, secrets, port, plan = 'unknown'
     if (!['free', 'byov', 'pro'].includes(plan)) throw new Error('Local props storage requires a known account plan; sign in and retry vibe dev');
     options.modules = ['_client-adapter.js', 'client-adapter.js', 'local-storage-host.mjs', 'local-outbound.mjs', 'dev-storage.js', 'sql-statements.mjs', 'worker.js']
       .map(name => ({ type: 'ESModule', path: join(devDir, name) }));
-    options.compatibilityDate = '2026-04-21';
+    options.compatibilityDate = '2026-12-01';
     options.d1Databases = { ...sqlAndFiles.d1Databases, PLATFORM_DB: 'LOCAL_PLATFORM_DB' };
     options.durableObjects = {
       VIBE_STORAGE_DO: { className: 'VibeStorageDO', useSQLite: true },
       VIBE_KV_DO: { className: 'VibeKvDO', useSQLite: true },
       BUDGET_DO: { className: 'AccountBudgetDO', useSQLite: true },
     };
-    options.durableObjectsPersist = join(devDir, 'do');
     // .dev.vars values reach the worker only through VIBE_SECRETS (local-storage-host.mjs).
     options.bindings = { LOCAL_SECRETS: secrets, LOCAL_CONFIG: { ...manifest, plan } };
     options.name = 'vibe';
     options.outboundService = 'vibe-outbound';
-    const { host, port: mfPort, kvPersist, d1Persist, r2Persist, durableObjectsPersist } = options;
-    return { host, port: mfPort, kvPersist, d1Persist, r2Persist, durableObjectsPersist, workers: [options, {
+    const { host, port: mfPort } = options;
+    return { host, port: mfPort, workers: [options, {
       name: 'vibe-outbound', modulesRoot: devDir,
       modules: ['local-outbound-service.mjs', 'outbound-worker.js'].map(name => ({ type: 'ESModule', path: join(devDir, name) })),
-      compatibilityDate: options.compatibilityDate,
+      compatibilityDate: '2026-12-01', // pin to wrangler-outbound.toml
       bindings: { vibeId: Number(manifest.vibeId), plan,
         allowance: DISPATCH_COMPUTE_LIMITS[plan].subRequests - 1, generation: 'props' },
     }] };
@@ -488,7 +509,24 @@ const MIME = {
   '.ico': 'image/x-icon', '.webp': 'image/webp', '.woff2': 'font/woff2',
 };
 
-function sendFile(target, res) {
+function refuseWorkerSource(pathname, res, workerSources) {
+  if (!workerSources) return false;
+  const normalized = normalizeManifestPath(pathname);
+  const source = workerSources.get(normalized);
+  if (normalized !== null && !source) return false;
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(source && !isRootStaticFileExcluded(source)
+    ? `Not found: ${source} is bundled into the worker, so the platform does not serve it at its own path. If your page also loads it, make a separate copy for the page.`
+    : 'Not found');
+  return true;
+}
+
+function sendFile(target, res, workerSources) {
+  // An index fallback or a filesystem alias can select a different file than the URL names.
+  if (workerSources) {
+    const file = relative('.', realpathSync.native(target));
+    if (refuseWorkerSource(encodeURIComponent(file), res, workerSources)) return;
+  }
   const buf = readFileSync(target);
   res.writeHead(200, { 'Content-Type': MIME[extname(target)] || 'application/octet-stream' });
   res.end(buf);
@@ -540,21 +578,21 @@ async function serveR2File(req, pathname, res, mf, manifest) {
 // Serve an exact static file if one exists for this path. Returns true if served.
 // `/` resolves to index.html so a static frontend is authoritative for the root,
 // matching production (platform serves the frontend; the worker serves /api).
-function tryStaticFile(pathname, res, isIgnored) {
+function tryStaticFile(pathname, res, isIgnored, workerSources) {
   const rel = pathname === '/' ? '/index.html' : pathname;
   if (!extname(rel)) return false;
   const filePath = resolve('.' + rel);
   // Prevent traversal outside the project dir.
   if (!filePath.startsWith(resolve('.') + '/') || isIgnored(filePath) || !existsSync(filePath) || !statSync(filePath).isFile()) return false;
-  sendFile(filePath, res);
+  sendFile(filePath, res, workerSources);
   return true;
 }
 
 // SPA fallback to index.html. Returns true if served.
-function serveIndexFallback(res, isIgnored) {
+function serveIndexFallback(res, isIgnored, workerSources) {
   const indexHtml = resolve('index.html');
   if (isIgnored(indexHtml) || !existsSync(indexHtml)) return false;
-  sendFile(indexHtml, res);
+  sendFile(indexHtml, res, workerSources);
   return true;
 }
 
@@ -578,6 +616,20 @@ export function needsViteBuild(dir) {
   const indexPath = join(dir, 'index.html');
   if (!existsSync(indexPath)) return false;
   return /<script[^>]+src=["'][^"']+\.(tsx?|vue|jsx)["']/i.test(readFileSync(indexPath, 'utf8'));
+}
+
+// Dev serves files as-is. Only a build command and a real dist/ indicate
+// that production serves build output instead of the project folder.
+function usesDist(isIgnored) {
+  if (!lstatSync('dist', { throwIfNoEntry: false })?.isDirectory()) return false;
+  return ['vibe.json', 'package.json'].some(file => {
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || isIgnored(file)) return false;
+    let config;
+    try { config = JSON.parse(readFileSync(file, 'utf8')); } catch { return false; }
+    return file === 'vibe.json'
+      ? typeof config?.build === 'string' && config.build.length > 0
+      : !!config?.scripts?.build;
+  });
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -612,14 +664,20 @@ async function main() {
 
   if (PLAN === 'unknown') throw new Error(`vibe dev could not read your plan, which sets the storage it runs. ${PLAN_ERROR} Then retry vibe dev`);
 
-  const { Miniflare, chokidar } = await loadDeps();
+  const { Miniflare, convertV4MiniflareOptions, chokidar } = await loadDeps();
+  // Miniflare 5 takes these options through its converter for the v4 shape.
+  // Every store persists under devDir, in the kv, d1, r2 and do folders
+  // Miniflare 3 wrote, so local data carries over, and the request.cf data
+  // Miniflare fetches is cached there too, never in the project's files.
+  const miniflareOptions = (secrets) => ({ ...convertV4MiniflareOptions(buildMfOptions(devDir, manifest, secrets, opts.port, PLAN, opts.generation)),
+    resourcePersistencePath: devDir, cf: join(devDir, 'cf.json') });
 
   stageRuntime(devDir, opts.generation, manifest);
   let extraction = extractToolsWithWarnings(readFileSync(workerFile, 'utf8'));
   let tools = extraction.tools;
   printDroppedTools(extraction.warnings);
   console.log(`Bundling ${workerFile}…`);
-  await bundleWorker(workerFile, join(devDir, 'worker.js'));
+  let bundledSources = await bundleWorker(workerFile, join(devDir, 'worker.js'));
   const missingFetch = await checkFetchHandler(workerFile, join(devDir, 'worker.js'));
   if (missingFetch) {
     console.error(`Error: ${missingFetch}`);
@@ -627,7 +685,7 @@ async function main() {
   }
 
   const secrets = loadDevVars();
-  const mf = new Miniflare(buildMfOptions(devDir, manifest, secrets, opts.port, PLAN, opts.generation));
+  const mf = new Miniflare(miniflareOptions(secrets));
 
   // Forward a request to the worker via Miniflare.
   const dispatch = async (method, url, headers, body, internal) => {
@@ -650,24 +708,42 @@ async function main() {
   // Single local origin: /files → local R2, /api + /mcp → worker, then frontend.
   const server = createServer(async (req, res) => {
     try {
-      const url = new URL(req.url, `http://localhost:${opts.port}`);
+      // Keep leading double slashes in the path so URL doesn't read a segment as a host.
+      const url = new URL(req.url.startsWith('/') ? '.' + req.url : req.url, `http://localhost:${opts.port}`);
       if (url.pathname.startsWith(DEV_PLATFORM_PREFIX + '/')) {
         res.writeHead(501, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(DEV_PLATFORM_REFUSAL));
+        return;
+      }
+      // Cloudflare answers /cdn-cgi/ paths before a vibe's worker sees them.
+      // Miniflare serves its own local routes there (R2 public and S3 access,
+      // image transforms, triggers), which no deployed vibe offers.
+      if (url.pathname === '/cdn-cgi' || url.pathname.startsWith('/cdn-cgi/')) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
         return;
       }
       if (url.pathname === '/files' || url.pathname.startsWith('/files/')) {
         await serveR2File(req, url.pathname, res, mf, manifest);
         return;
       }
-      const path = decodeURIComponent(url.pathname);
+      let path;
+      try { path = decodeURIComponent(url.pathname); } catch { path = null; }
       // As in production (src/services/mcp-proxy.ts), a path under /mcp/ is
       // not an MCP endpoint and never reaches the worker or the SPA fallback.
-      if (path.startsWith('/mcp/') && path !== '/mcp/') {
+      if ((path ?? url.pathname).startsWith('/mcp/') && path !== '/mcp/') {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: MCP_SUBPATH_MESSAGE } }));
         return;
       }
+      if (path === null) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      const isApiPath = url.pathname === '/api' || url.pathname.startsWith('/api/');
+      const workerSources = isApiPath || usesDist(isIgnored) ? null : bundledSources;
+      if (refuseWorkerSource(url.pathname, res, workerSources)) return;
       if (path === '/mcp' || path === '/mcp/') {
         const body = (await readBody(req)) || Buffer.from('');
         const rpc = await handleMcp(body, tools, async (name, args) => {
@@ -693,14 +769,16 @@ async function main() {
         res.end('Not found');
         return;
       }
-      if (tryStaticFile(path, res, isIgnored)) return;
+      // A bundled index is absent from both the root lookup and the SPA fallback.
+      const bundledIndex = workerSources?.has('index.html');
+      if ((path !== '/' || !bundledIndex) && tryStaticFile(path, res, isIgnored, workerSources)) return;
       const body = await readBody(req);
       const wr = await dispatch(req.method, `http://localhost${req.url}`, req.headers, body);
-      if (wr.status !== 404) {
+      if (wr.status !== 404 || bundledIndex) {
         await relayWorkerResponse(wr, res);
         return;
       }
-      if (serveIndexFallback(res, isIgnored)) return;
+      if (serveIndexFallback(res, isIgnored, workerSources)) return;
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not found');
     } catch (err) {
@@ -753,13 +831,14 @@ async function main() {
     if (reloading) { pending = true; return; } // coalesce edits during a rebuild
     reloading = true;
     try {
-      await bundleWorker(workerFile, join(devDir, 'worker.js'));
+      const nextWorkerSources = await bundleWorker(workerFile, join(devDir, 'worker.js'));
       const missing = await checkFetchHandler(workerFile, join(devDir, 'worker.js'));
       if (missing) throw new Error(missing);
       extraction = extractToolsWithWarnings(readFileSync(workerFile, 'utf8'));
       tools = extraction.tools;
       printDroppedTools(extraction.warnings);
-      await mf.setOptions(buildMfOptions(devDir, manifest, loadDevVars(), opts.port, PLAN, opts.generation));
+      await mf.setOptions(miniflareOptions(loadDevVars()));
+      bundledSources = nextWorkerSources;
       console.log(`↻ reloaded (${new Date().toLocaleTimeString()})`);
     } catch (err) {
       console.error(`✗ reload failed: ${err && err.message || err}`);
