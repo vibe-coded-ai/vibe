@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildMfOptions, createVibeIgnore, DEV_PLATFORM_PREFIX, DEV_PLATFORM_REFUSAL, MCP_SUBPATH_MESSAGE, extractTools, extractToolsWithWarnings, printDroppedTools, withDispatchHeaders, ipv6PortTaken, needsViteBuild } from '../dev-server.mjs';
+import { buildMfOptions, createVibeIgnore, DEV_PLATFORM_PREFIX, DEV_PLATFORM_REFUSAL, MCP_SUBPATH_MESSAGE, extractTools, extractToolsWithWarnings, printToolWarnings, withDispatchHeaders, ipv6PortTaken, needsViteBuild } from '../dev-server.mjs';
 import { splitSqlStatements } from '../sql-statements.mjs';
 
 const VIBE_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../../bin/vibe');
@@ -687,7 +687,7 @@ function sync_tool(env) {}
   const original = console.error;
   console.error = (message) => messages.push(message);
   try {
-    printDroppedTools(result.warnings);
+    printToolWarnings(result.warnings);
   } finally {
     console.error = original;
   }
@@ -702,7 +702,7 @@ test('extractTools: ignores functions without @mcp-expose', () => {
   assert.equal(extractTools(src).length, 0);
 });
 
-test('extractTools: drops tools that production rejects and reports the reason', () => {
+test('extractTools: drops tools that production rejects, keeps one with a bad hint, and reports the reason', () => {
   const src = `/**\n * @mcp-expose\n * @description Invalid camelCase tool\n */\nasync function addNote(env) {}`;
   const result = extractToolsWithWarnings(src);
   assert.deepEqual(result.tools, []);
@@ -711,17 +711,20 @@ test('extractTools: drops tools that production rejects and reports the reason',
     issue: 'Tool name must be snake_case (lowercase letters, numbers, underscores only)',
     severity: 'error',
   }]);
+  const marked = extractToolsWithWarnings('/**\n * @mcp-expose\n * @mcp-hints safe\n */\nasync function add_note(env) {}');
+  assert.equal(marked.tools.length, 1);
 
   const messages = [];
   const original = console.error;
   console.error = (message) => messages.push(message);
   try {
-    printDroppedTools(result.warnings);
+    printToolWarnings([...result.warnings, ...marked.warnings]);
   } finally {
     console.error = original;
   }
   assert.deepEqual(messages, [
     "Warning: MCP tool 'addNote' was dropped: Tool name must be snake_case (lowercase letters, numbers, underscores only)",
+    "Warning: MCP tool 'add_note': @mcp-hints on 'add_note' was ignored: unknown hint 'safe'. Hints: read-only, destructive, additive, idempotent, closed-world, open-world",
   ]);
 });
 
@@ -2285,7 +2288,10 @@ for (const template of ['site', 'tools', 'tools-sql', 'vue']) {
         assert.equal(note.success, true);
         const id = note.data.id;
         observed.push(normalizeOutcome(note));
-        observed.push(await outcome(await call('/api/list_notes', 'POST', { tag: 'parity' })));
+        const listed = await call('/api/list_notes', 'POST', { tag: 'parity' });
+        assert.equal(listed.status, 200);
+        assert.deepEqual((await listed.clone().json()).data.map(note => note.text), ['first']);
+        observed.push(await outcome(listed));
         observed.push(await outcome(await call('/api/update_note', 'POST', { id, text: 'second' })));
         observed.push(await outcome(await call('/api/delete_note', 'POST', { id })));
         observed.push(await outcome(await call('/api/list_notes', 'POST', { tag: 'parity' })));
@@ -2379,6 +2385,9 @@ test('props local storage round-trips R2, metadata, allocation, D1 batches and s
     });
     await env.KV.put('item', JSON.stringify({ answer: 42 }), { metadata: { tag: 'local' } });
     const metadata = await env.VIBE_STORAGE.getWithMetadata('item', 'json');
+    const many = [...await env.VIBE_STORAGE.get(['item', 'missing'], 'json')];
+    let manyError;
+    try { await env.VIBE_STORAGE.get(Array(101).fill('item')); } catch (error) { manyError = error.message.split('.')[0]; }
     await env.VIBE_R2.put('folder/item', new Blob(['file bytes']), { httpMetadata: new Headers({ 'content-type': 'text/plain' }), customMetadata: { tag: 'local' } });
     const object = await env.VIBE_R2.get('folder/item');
     const headers = new Headers(); object.writeHttpMetadata(headers);
@@ -2396,7 +2405,7 @@ test('props local storage round-trips R2, metadata, allocation, D1 batches and s
     try { await env.VIBE_R2.createDownloadUrl('folder/item'); } catch (error) { signingError = error.message; }
     let traversalError;
     try { await env.VIBE_R2.get('../private'); } catch (error) { traversalError = error.message; }
-    return Response.json({ metadata, alias: env.KV === env.VIBE_STORAGE, file: await object.text(),
+    return Response.json({ metadata, many, manyError, alias: env.KV === env.VIBE_STORAGE, file: await object.text(),
       contentType: headers.get('content-type'), custom: object.customMetadata, keys: (await env.VIBE_R2.list({ prefix: 'folder/' })).objects.map(o => o.key),
       ids: await env.VIBE_STORAGE._allocateIds('items', 2, 100), row, count: batch[0].results[0].n,
       bookmarkType: typeof await session.getBookmark(), batchError, tailError, signingError, traversalError });
@@ -2405,7 +2414,7 @@ test('props local storage round-trips R2, metadata, allocation, D1 batches and s
   if (!server) return;
   const data = await (await fetch(server.base + '/api/exercise')).json();
   assert.deepEqual(data, { metadata: { value: { answer: 42 }, metadata: { tag: 'local' }, cacheStatus: null },
-    alias: true, file: 'file bytes', contentType: 'text/plain', custom: { tag: 'local' }, keys: ['folder/item'],
+    many: [['item', { answer: 42 }], ['missing', null]], manyError: 'One key-value read takes at most 100 keys, so nothing was read', alias: true, file: 'file bytes', contentType: 'text/plain', custom: { tag: 'local' }, keys: ['folder/item'],
     ids: { startId: 100, count: 2 }, row: { bytes: [0, 255] }, count: 2, bookmarkType: 'string',
     batchError: 'batch() takes 1 to 100 statements made with prepare()', tailError: 'One SQL statement per prepare(); use batch() to run several',
     signingError: DEV_PLATFORM_REFUSAL.error, traversalError: 'Invalid key format' });

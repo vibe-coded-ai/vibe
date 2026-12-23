@@ -187,10 +187,9 @@ _print_tool_count() {
   fi
 }
 
-# A refused _api call leaves "__rate_limited <seconds> [address|account]" as
-# its output (the second word is whose counter ran out). True when $1 is that
-# marker; sleeps the delay (capped at 30 s) so a wait loop can poll again
-# instead of failing.
+# A refused _api call leaves "__rate_limited <seconds> <the platform's
+# sentence>" as its output. True when $1 is that marker; sleeps the delay
+# (capped at 30 s) so a wait loop can poll again instead of failing.
 _api_was_rate_limited() {
   local wait
   [[ "${1:-}" == __rate_limited* ]] || return 1
@@ -287,8 +286,8 @@ _api() {
       return 1
     fi
     if _is_build_limit_error "$body" 2>/dev/null; then _build_limit_hint "$body"; fi
-    # A per-minute bucket refilling within a minute is worth one pause; a build
-    # cap or a longer Retry-After is the caller's to report.
+    # A bucket refilling within a minute is worth one pause; a build cap or a
+    # longer Retry-After is the caller's to report.
     if [ "${_API_RETRIED:-0}" = 0 ] && [ "${WAIT_FOR_BUILD_LIMIT:-0}" != 1 ] \
        && _rate_limit_wait_ok "$retry_after" && ! _is_build_limit_error "$body" 2>/dev/null; then
       echo "Too many requests; retrying in $retry_after second$([ "$retry_after" = 1 ] || echo s)…" >&"${_API_RETRY_NOTICE_FD:-2}"
@@ -302,7 +301,7 @@ _api() {
     else
       echo "Too many requests; try again later.$error_suffix" >&2
     fi
-    printf '__rate_limited %s %s' "${retry_after:-5}" "$(printf '%s' "$body" | jq -r '.scope // empty' 2>/dev/null)"
+    printf '__rate_limited %s %s' "${retry_after:-5}" "$(printf '%s' "$body" | jq -r "$CLEAN_JQ"' .error // empty | clean_line' 2>/dev/null)"
     return 1
   fi
   printf '%s' "$body"
@@ -534,9 +533,9 @@ _print_settings() {
 _print_private_access() {
   local url="$1" manage_url="$2" built="${3:-}"
   if [ "$built" = "built" ]; then
-    echo "This vibe is private: you and anyone you invite (signed in) can open $url; anonymous requests get 401. To let others in, change visibility and the interaction policy at $manage_url."
+    echo "This vibe is private: you and anyone you invite (signed in) can open $url; anonymous requests get 401 (browsers are sent to sign in). To let others in, change visibility and the interaction policy at $manage_url."
   else
-    echo "This vibe is private: once $url has a build, you and anyone you invite (signed in) can open it and anonymous requests get 401; until then it answers 404. To let others in, change visibility and the interaction policy at $manage_url."
+    echo "This vibe is private: once $url has a build, you and anyone you invite (signed in) can open it and anonymous requests get 401 (browsers are sent to sign in); until then it answers 404. To let others in, change visibility and the interaction policy at $manage_url."
   fi
 }
 
@@ -1431,26 +1430,16 @@ PREVIEW_PART_DELETES=800
 PREVIEW_MAX_SERVED_FILES=5000
 
 # What a refused upload request means: _api has already said why (network
-# error or expired login). Two buckets answer 429 here: the per-minute request
-# limit (seconds to wait) and the hourly upload allowance (minutes); the
-# message names the one the wait time implies. PREVIEW_SAVED is 1 once a
-# request of this push saved or deleted a file. Arg: the answer.
+# error or expired login). A 429 here is the request limit or the upload
+# allowance, and the platform's sentence says which and when it resets.
+# PREVIEW_SAVED is 1 once a request of this push saved or deleted a file.
+# Arg: the answer.
 _preview_upload_refused() {
-  local result="$1" saved="No files were saved; no build was started."
+  local result="$1" saved="No files were saved; no build was started." sentence
   if [ "${PREVIEW_SAVED:-0}" = 1 ]; then saved="Some changes were saved; no build was started. Running vibe preview again sends only what the platform does not hold."; fi
   if [[ "$result" == __rate_limited* ]]; then
-    local wait_s="${result#__rate_limited }" scope allowance
-    scope="${wait_s#* }"; wait_s="${wait_s%% *}"
-    case "$scope" in
-      address) allowance="this network address has used its 30 uploads this hour, shared by every account using it; vibe status --plan shows this account's own count" ;;
-      account) allowance="this account has used its 30 uploads this hour" ;;
-      *) allowance="30 uploads an hour per account and address" ;;
-    esac
-    if [[ "$wait_s" =~ ^[0-9]+$ ]] && [ "$wait_s" -gt 60 ]; then
-      echo "That is the source-upload allowance ($allowance), separate from the build allowance. $saved Keep iterating with \`vibe dev\` meanwhile." >&2
-    else
-      echo "That is the per-minute request limit, not the build or upload allowance. $saved Run vibe preview again after the wait." >&2
-    fi
+    sentence="${result#__rate_limited * }"
+    echo "${sentence:+$sentence }$saved Run vibe preview again after the wait; \`vibe dev\` works meanwhile." >&2
   elif [ "${PREVIEW_SAVED:-0}" = 1 ]; then
     echo "$saved" >&2
   fi
@@ -1771,8 +1760,11 @@ cmd_preview() {
   local prune_paths
   prune_paths=$(cat "$work/prune.json")
   rm -rf "$work"
-  echo "Uploaded $count files."
-  if [ "$sent_count" -lt "$count" ]; then echo "$((count - sent_count)) of them were already stored unchanged and were not sent again."; fi
+  if [ "$sent_count" -lt "$count" ]; then
+    echo "Uploaded $sent_count of $count files; $((count - sent_count)) already stored unchanged."
+  else
+    echo "Uploaded $count files."
+  fi
   printf '%s' "$prune_paths" | jq -r "$CLEAN_JQ"' .[] | "Removed remote file: \(clean_line)"'
   MUTATION_RESULT="$UPLOAD"
 
@@ -2037,7 +2029,7 @@ cmd_publish() {
     _sync_manifest_storage "$current"
     visibility=$(echo "$current" | jq -r '(.vibe.visibility // .visibility) // empty' 2>/dev/null) || visibility=""
     if [ -z "$visibility" ]; then
-      echo "Who can open it: the sharing settings could not be read just now; see $manage_url (private by default: anonymous requests get 401)."
+      echo "Who can open it: the sharing settings could not be read just now; see $manage_url. A vibe is private by default: anonymous requests get 401 (browsers are sent to sign in)."
       [ "$HTTP" = "401" ] && open_url="$manage_url"
     elif [ "$visibility" = "private" ]; then
       _print_private_access "$open_url" "$manage_url" built
@@ -2255,7 +2247,7 @@ cmd_call() {
   _remove_on_exit "$body_file"
   local -a build_body=(jq -cjne --arg n "$tool" --arg v "$version" '
     input as $a | select(($a | type) == "object" and isempty(inputs)) |
-    {jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $n, arguments: $a, _meta: {"io.modelcontextprotocol/protocolVersion": $v}}}')
+    {jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $n, arguments: $a, _meta: {"io.modelcontextprotocol/protocolVersion": $v, "io.modelcontextprotocol/clientCapabilities": {}}}}')
   if ! {
     case "$args" in
       @*) source=" in '${args#@}'"; "${build_body[@]}" < "${args#@}" ;;
@@ -2894,7 +2886,89 @@ cmd_urls() {
   fi
 }
 
+# jq: one read of live output as terminal lines: a call's header, then what it
+# printed, indented, so a line break in the text cannot pass for a new header.
+LIVE_LOGS_JQ="$CLEAN_JQ"'
+def row: .text | clean | split("\n") | join("\n                 ");
+(if .restarted then "-- connection restarted, some lines may be missing --" else empty end),
+(if .dropped > 0 then "-- \(.dropped) line\(if .dropped == 1 then "" else "s" end) dropped: the vibe prints faster than this view can show --" else empty end),
+(.lines[] |
+  if .level == "call" then "\(.at[0:19] + "Z" | fromdateiso8601 | strflocaltime("%H:%M:%S"))  \(.text | clean_line)"
+  elif .level == "more" then "          -- \(.text | clean_line)"
+  else "          \((.level | clean_line) + "      " | .[0:6]) \(row)" end)'
+
+# Sleeps $1 seconds, or until _live_logs' hour ends if that is sooner.
+_live_pause() {
+  local left=$((ends - SECONDS))
+  [ "$left" -gt 0 ] || return 0
+  sleep "$(($1 < left ? $1 : left))"
+}
+
+# Counts a read of _live_logs that got no answer, or no room under the rate
+# limit, and waits $1 seconds for the next. The sixth in a row ends the command.
+_live_missed() {
+  misses=$((misses + 1))
+  if [ "$misses" -ge 6 ]; then
+    echo "Stopped: six reads in a row failed. To try again: $VIBE_COMMAND_LINE" >&2
+    exit 1
+  fi
+  _live_pause "$1"
+}
+
+# Prints what the vibe prints until a read is refused, six in a row are missed,
+# the hour is over or the user stops it. Each read passes every check of the
+# platform again.
+_live_logs() {
+  local env="$1" cursor="" result status reason last="" misses=0 ends=$((SECONDS + 3600))
+  _load_creds
+  _load_manifest
+  while [ -z "$last" ]; do
+    # One read starts after the hour ends, for the lines of the last pause.
+    [ "$SECONDS" -lt "$ends" ] || last=1
+    status=0
+    result=$(_API_NO_RETRY=1 _API_OUTCOME_UNKNOWN=1 _api GET \
+      "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/live-logs?environment=$env${cursor:+&cursor=$cursor}" --max-time 8) || status=$?
+    if [[ "$result" == __rate_limited* ]]; then
+      read -r _ status reason <<<"$result"
+      printf '%s\n' "$reason" >&2
+      { [ -n "$cursor" ] && _rate_limit_wait_ok "$status"; } || exit 1
+      _live_missed "$status"
+      continue
+    fi
+    if [ "$status" = 3 ] && [ -n "$cursor" ]; then
+      # The platform serves a line for 20 seconds at most, and may forget it after
+      # 10 without a request, so the first retry comes soon. Lines can still be
+      # lost when the missed read or the retry is slow; the next answer says so.
+      _live_missed $((misses > 0 ? 10 : 3))
+      continue
+    fi
+    [ "$status" = 0 ] || exit 1
+    _check_success "$result" "Live output"
+    misses=0
+    [ -n "$cursor" ] || echo "→ $USER_SLUG/$VIBE_SLUG ($env). Live output, Ctrl-C to stop. Nothing is saved." >&2
+    printf '%s' "$result" | jq -r "$LIVE_LOGS_JQ"
+    cursor=$(printf '%s' "$result" | jq -r '.cursor | select(test("^[0-9a-f.-]+$"))')
+    _live_pause 5
+  done
+  echo "Stopped after an hour. To keep watching: $VIBE_COMMAND_LINE" >&2
+}
+
 cmd_logs() {
+  local live="" env=""
+  while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+      --live) live=1 ;;
+      --preview|--production) env="${1#--}" ;;
+      *) echo "Error: Unknown logs option: $1" >&2; exit 1 ;;
+    esac
+    shift
+  done
+  if [ -n "$live" ]; then
+    [ $# -eq 0 ] || { echo "Usage: vibe logs --live [--production]" >&2; exit 1; }
+    _live_logs "${env:-preview}"
+    return
+  fi
+  [ -z "$env" ] || { echo "Error: --$env goes with --live: vibe logs --live --$env" >&2; exit 1; }
   _load_creds
   _load_manifest
 
@@ -3779,7 +3853,7 @@ USAGE
       if [ "$visibility" = "private" ]; then
         _print_private_access "$link" "$manage_url" "$built"
       elif [ "$policy" = "invite_only" ]; then
-        echo "This vibe is invite-only: you and anyone you invite (signed in) can open $link; anonymous requests get 401. Change who can open it at $manage_url."
+        echo "This vibe is invite-only: you and anyone you invite (signed in) can open $link; anonymous requests get 401 (browsers are sent to sign in). Change who can open it at $manage_url."
       elif [ -n "$visibility" ]; then
         echo "Anyone with this link can open it (the vibe is $visibility)."
         [ -z "$built" ] && _files_unbuilt_hint "$environment"
@@ -3860,7 +3934,11 @@ USAGE
         return 0
       fi
       # The quota is the owner's, so the figure covers every vibe on the account.
-      echo "$RESULT" | jq -r 'def mib: . / 1048576 * 10 | round / 10 | tostring + " MiB"; "Files across all your vibes: \(.bytesUsed | mib) of \(.limitBytes | mib) used, \(.remainingBytes | mib) left."'
+      # An amount above zero that rounds to 0 MiB prints in KiB, or in bytes below 1 KiB.
+      echo "$RESULT" | jq -r 'def tenths: . * 10 | round / 10;
+        def size: (. / 1048576 | tenths) as $mib
+          | if $mib > 0 or . <= 0 then "\($mib) MiB" elif . >= 1024 then "\(. / 1024 | tenths) KiB" else "\(.) bytes" end;
+        "Files across all your vibes: \(.bytesUsed | size) of \(.limitBytes | size) used, \(.remainingBytes | size) left."'
       echo "An upload counts when the file arrives; a file it overwrites stays counted until the hourly recount."
       ;;
 
@@ -4113,7 +4191,7 @@ _print_command_help() {
     list) printf '%s\n' "Usage: vibe list" "List your vibes; * marks the current folder's vibe. No manifest needed." ;;
     source) printf '%s\n' "Usage: vibe source [path]" "List deployed source paths, sizes and etags, or write a file's exact bytes to stdout. Uses .vibe-coded.json." ;;
     dev) printf '%s\n' "Usage: vibe dev [--port N] [--reset] [--generation current] | vibe dev seed <file.sql>" "Run the worker and local storage on this machine; --reset clears local state. Works before vibe init: the folder needs a worker or index.html." "Signed in, it reads your plan once (Free: no SQL or files). Runs the current props runtime; other generations are refused." "On first run of each skill version, installs miniflare, esbuild, chokidar and acorn with npm in ${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime." ;;
-    preview|deploy) printf '%s\n' "Usage: vibe preview [--prune|--no-prune]" "Mirror local source to preview and wait for its build." "Uploads are limited to 30 an hour per account and address, separate from the build allowance." ;;
+    preview|deploy) printf '%s\n' "Usage: vibe preview [--prune|--no-prune]" "Mirror local source to preview and wait for its build." "Uploads are limited to 60 an hour per account and 100 per address, separate from the build allowance." ;;
     publish) printf '%s\n' "Usage: vibe publish [--open] [--force]" "Promote the live preview build to production. Stops when a file changed since the last vibe preview or when production already serves that build; --force promotes anyway. --open opens the app, or its sharing page while it is private, in your browser." "Preview data does not carry to production; production keeps its own data." ;;
     status) printf '%s\n' "Usage: vibe status [--plan]" "Show live preview/production build IDs and recent build history." "--plan shows your plan instead: monthly calls, vibes, preview builds and source uploads used. No .vibe-coded.json needed." ;;
     urls) printf '%s\n' "Usage: vibe urls" "Print preview and production app/MCP endpoints." ;;
@@ -4121,7 +4199,7 @@ _print_command_help() {
     call) printf '%s\n' "$CALL_USAGE" "Pass one JSON object inline, from a file (@args.json), or from stdin (-)." "Call one live MCP tool as the owner and print its text result. Targets the preview build; --production targets production." "The → owner/slug (env) line goes to stderr; stdout carries only the result." ;;
     sql) printf '%s\n' "Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write]" "Run one SQL statement on the vibe's own database as the owner (Pro or Pro+; after a downgrade to Free, reads and most DELETEs still run). Targets the preview database; --production the published one." "Read-only by default: only SELECT (or WITH ... SELECT) runs. --write runs INSERT, UPDATE, DELETE or REPLACE. Schema changes (CREATE, ALTER, DROP, PRAGMA) are refused: make them in the worker's code." "List tables with vibe sql \"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'\" and a table's columns with vibe sql \"SELECT * FROM pragma_table_xinfo('notes')\" (PRAGMA statements are refused)." "Put values in --params for ? placeholders; numbers bind as numbers, so send a value for a TEXT column as a string (\"42\", not 42); pass a whole number past 9007199254740991 as a string." "Prints the column names, then each row, as JSON arrays on stdout, at most 1,000 rows and 1 MB; the summary goes to stderr." "It runs on the platform, not on vibe dev's local database: vibe dev seed <file.sql> applies SQL there." ;;
     connect) printf '%s\n' "Usage: vibe connect [<owner>/<slug>] [--name N] [--oauth|--token] [--print|--revoke]" "Register or revoke a scoped MCP connection in Claude Code: this vibe, or <owner>/<slug> for a vibe shared with you." "--token registers it with a connection token$([ "$CONNECT_AUTH_DEFAULT" = token ] && echo " (the default)"); --oauth registers it with no token, and Claude Code signs in through your browser$([ "$CONNECT_AUTH_DEFAULT" = oauth ] && echo " (the default)")." "--print creates a real connection token and prints its command (with --oauth, only the command). Revoke it with: vibe connect [<owner>/<slug>] --revoke" ;;
-    logs) printf '%s\n' "Usage: vibe logs [build-id]" "Show build logs only; defaults to the last build started from this machine; vibe logs <id> for another. Worker console output is not visible anywhere." ;;
+    logs) printf '%s\n' "Usage: vibe logs [build-id] | vibe logs --live [--production]" "Show build logs; defaults to the last build started from this machine; vibe logs <id> for another." "--live shows what the running vibe prints, as each call ends (Pro or Pro+): each call that prints or fails, then its console output and errors. Targets the preview build; --production targets production. Ctrl-C stops it; it stops by itself after an hour." "Lines appear when the call that printed them ends. Nothing is saved, so --live shows only the calls that end while it runs. On any plan, vibe dev shows what your vibe prints on your own machine." ;;
     settings) printf '%s\n' "Usage: vibe settings [--title T] [--visibility private|unlisted|public] [--interaction public|public_read|authenticated|invite_only]" "View settings or update the title; exposure changes are web-only and exit non-zero." ;;
     access) printf '%s\n' "Usage: vibe access list|grant|update|revoke|revoke-all [args]" "List access in the CLI; owner-only mutations are completed on the website." ;;
     secrets) printf '%s\n' "Usage: vibe secrets list|create|update|delete|audit [NAME]" "Manage write-only worker secrets (Pro). Authorization and Cookie never reach the worker. For a machine endpoint, create a dedicated secret with vibe secrets create SYNC_TOKEN, send it in X-Webhook-Token and check it against await env.VIBE_SECRETS.get('SYNC_TOKEN') in the worker. Provider signature headers and X-Webhook-* are forwarded. See references/platform-patterns.md for the webhook inbox recipe, including the website step for anonymous access." ;;

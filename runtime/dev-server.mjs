@@ -33,7 +33,7 @@ import { extractToolsWithWarnings } from './mcp-tools.mjs';
 import { safeR2Key, vibeR2Prefix } from './r2-keys.js';
 import { getContentType } from './static-content-types.mjs';
 import { isRootStaticFileExcluded, normalizeManifestPath } from './static-artifact-paths.js';
-import { DISPATCH_COMPUTE_LIMITS } from './outbound-worker.js';
+import { OUTBOUND_ALLOWANCE } from './outbound-worker.js';
 
 export { extractTools, extractToolsWithWarnings } from './mcp-tools.mjs';
 
@@ -141,10 +141,10 @@ function findNestedWorkerFile() {
   return null;
 }
 
-export function printDroppedTools(warnings) {
-  for (const warning of warnings.filter((item) =>
-    item.severity === 'error' || item.issue.includes('will not be extracted by the platform'))) {
-    console.error(`Warning: MCP tool '${warning.tool}' was dropped: ${warning.issue}`);
+export function printToolWarnings(warnings) {
+  for (const { tool, issue, severity } of warnings) {
+    const dropped = severity === 'error' || issue.includes('will not be extracted by the platform');
+    console.error(`Warning: MCP tool '${tool}'${dropped ? ' was dropped' : ''}: ${issue}`);
   }
 }
 
@@ -346,7 +346,7 @@ export function buildMfOptions(devDir, manifest, secrets, port, plan = 'unknown'
       modules: ['local-outbound-service.mjs', 'outbound-worker.js'].map(name => ({ type: 'ESModule', path: join(devDir, name) })),
       compatibilityDate: '2026-12-01', // pin to wrangler-outbound.toml
       bindings: { vibeId: Number(manifest.vibeId), plan,
-        allowance: DISPATCH_COMPUTE_LIMITS[plan].subRequests - 1, generation: 'props' },
+        allowance: OUTBOUND_ALLOWANCE[plan], generation: 'props' },
     }] };
   }
 }
@@ -675,7 +675,7 @@ async function main() {
   stageRuntime(devDir, opts.generation, manifest);
   let extraction = extractToolsWithWarnings(readFileSync(workerFile, 'utf8'));
   let tools = extraction.tools;
-  printDroppedTools(extraction.warnings);
+  printToolWarnings(extraction.warnings);
   console.log(`Bundling ${workerFile}…`);
   let bundledSources = await bundleWorker(workerFile, join(devDir, 'worker.js'));
   const missingFetch = await checkFetchHandler(workerFile, join(devDir, 'worker.js'));
@@ -836,7 +836,7 @@ async function main() {
       if (missing) throw new Error(missing);
       extraction = extractToolsWithWarnings(readFileSync(workerFile, 'utf8'));
       tools = extraction.tools;
-      printDroppedTools(extraction.warnings);
+      printToolWarnings(extraction.warnings);
       await mf.setOptions(miniflareOptions(loadDevVars()));
       bundledSources = nextWorkerSources;
       console.log(`↻ reloaded (${new Date().toLocaleTimeString()})`);

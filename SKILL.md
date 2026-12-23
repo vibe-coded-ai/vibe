@@ -1,6 +1,6 @@
 ---
 name: vibe-coded-ai
-version: 0.12.0
+version: 0.13.0
 description: Build, host, and connect vibes on vibe-coded.ai from your coding agent — data stores your AI reads and writes through MCP tools, or static and Vue web apps. Covers the whole lifecycle — scaffold, run locally, preview, publish, connect an AI client — plus settings, access, and secrets.
 allowed-tools:
   - Bash
@@ -186,7 +186,7 @@ settings. To use a vibe someone shared with you, run `vibe connect <owner>/<slug
 | `fetch <path> [--production] [--headers\|-i]` | Fetch a page or file from the preview build as the owner (`--production` for production); 2xx and 3xx succeed; redirects print Location without following it; `--headers` (`-i`) includes the status line and file-serving headers |
 | `connect [<owner>/<slug>] [--revoke]` | Connect Claude Code to a vibe (yours or one shared with you) |
 | `status [--plan]` | Live builds, tool counts, and plan (`--plan` also shows this month's usage against the plan's budget); upgrades are at vibe-coded.ai/billing |
-| `logs [build-id]` | Build logs |
+| `logs [build-id]` | Build logs; `logs --live [--production]` shows what the running vibe prints, as each call ends (Pro) |
 | `urls` | Preview, production and MCP URLs |
 | `settings [--title T]` | View settings, change the title; visibility and interaction are web-only |
 | `access list` | List collaborators; grants and revokes are web-only |
@@ -228,12 +228,14 @@ Details and examples (including running SQL against a live vibe):
 
 - **`@mcp-expose`** on an `async function` makes it an MCP tool, served at
   `POST /api/<tool_name>`. Function names are snake_case; `env` is the last
-  parameter.
+  parameter. `@mcp-title` and `@mcp-hints` (e.g. `read-only`) label it for MCP clients:
+  [references/platform-patterns.md](references/platform-patterns.md).
 - Worker responses are `{ success: true, data }` or `{ success: false, error }`.
 - The frontend calls the worker with relative `/api/` paths, never absolute URLs.
 - Create SQL tables in code (`CREATE TABLE IF NOT EXISTS`); preview starts empty.
   Any Pro vibe can switch to SQL: use `env.VIBE_D1` and rebuild.
 - Key-value storage is strongly consistent: `get()` and `list()` see every earlier write.
+  `get([k1, k2, ...])` reads up to 100 keys as one operation and returns a `Map`.
 - Key-value, file and SQL calls share a budget of 500 storage operations per request on
   Free, 10,000 on paid plans (a read or SQL statement counts 1; a write, list or delete
   counts 10); SQL rows read and written also count toward monthly calls. Paginate large jobs

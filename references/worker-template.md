@@ -18,6 +18,8 @@ const corsHeaders = {
 
 /**
  * @mcp-expose
+ * @mcp-title Save an item
+ * @mcp-hints additive closed-world
  * @description Save an item. Returns the saved item with its id.
  * @param {string} name - Item name (required)
  */
@@ -92,5 +94,7 @@ after the response is sent. Work still running then is cancelled: its `catch` an
 `finally` blocks do not run, so it cannot record the failure. Its storage calls
 count against the same per-request budget.
 
-Worker console output is not visible anywhere. `vibe logs` (MCP: `logs`) shows
-build logs only.
+`vibe logs` (MCP: `logs`) shows build logs. `vibe logs --live [--production]`
+shows what the running vibe prints, as each call ends (Pro); over MCP, `call_tool`
+and `fetch_page` return it with `include_logs: true`. Nothing is saved, so
+a call that ends while nobody watches leaves nothing. `vibe dev` shows it on any plan.

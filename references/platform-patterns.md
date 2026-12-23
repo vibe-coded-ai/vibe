@@ -3,7 +3,7 @@
 ## Access and owner checks
 
 New vibes start with visibility private and interaction policy invite_only. Publishing does not change these access settings.
-On private vibes, anonymous requests receive 401 before the worker runs, including webhook and cron requests. A host with no build yet answers 404 to everyone (production until the first publish).
+On private vibes, anonymous requests receive 401 before the worker runs, including webhook and cron requests (browsers are sent to sign in). A host with no build yet answers 404 to everyone (production until the first publish).
 Visibility (private, unlisted, public) and interaction policy (public, public_read, authenticated, invite_only) change only on the website.
 Through MCP, get_vibe returns the manageUrl to give the owner; through the CLI, vibe settings prints the page.
 Check private vibes as the owner with `vibe call` (MCP: `call_tool`) or `vibe fetch` (MCP: `fetch_page`).
@@ -18,7 +18,7 @@ What counts as an API call, and what the worker can connect to: [plan terms](pla
 `usage` reports account-wide key-value, SQL and file storage; SQL includes preview and production databases.
 Outbound `fetch`, outbound WebSocket and `EventSource` are allowed: 5 per request on Free, 20 on Pro, 50 on Pro+. Fetch follows redirects; each hop uses one slot. Builds refuse `cloudflare:sockets`, `node:net`/`net`, `node:tls`/`tls`, `node:module`/`module` (and `createRequire` through it) and non-literal dynamic `import()`, naming the file and line; this covers dependencies and emitted bundles. Default `node:process`/`process` imports work; builds reject process namespace/dynamic imports, `require`, star re-exports and named `getBuiltinModule` imports. A handler must send its first byte within 30 seconds or the platform answers 504. Work registered with `ctx.waitUntil` before returning runs for at most 30 seconds after the response is sent; work still running then is cancelled and its `catch` and `finally` blocks do not run. Its storage calls count against the same per-request budget (see `worker-template.md`). Inbound WebSocket upgrades are refused with HTTP 400.
 A vibe's source holds at most 10,000 files, and one source upload at most 1,000 (counting the paths it deletes). `vibe preview` sends only the files the vibe does not already hold byte for byte, in parts of at most 200, and starts one build once every part is saved; a push cut off partway leaves the build as it was, and the next `vibe preview` sends what is still missing. A re-sent file the vibe already holds is not written again. `push_source` keeps the files it does not name, so through MCP a source grows to 10,000 in batches. One build serves at most 5,000 files and 500 MiB (from `dist/`, or from the project folder when there is no `dist/`); a build past either is refused with a message naming the cap.
-Monthly calls include API calls, builds, storage operations and SQL rows read and written. Key-value, file and SQL calls share 500 storage operations per request on Free, 10,000 on paid plans (a read or SQL statement counts 1, a batch one per statement; a write, list or delete counts 10 per key) and are charged to monthly calls in the same proportion. Each preview build and each publish counts as about 2,222 calls on Free or 833 on Pro and Pro+ against the monthly allowance. Preview builds also count toward the hourly and daily build caps; publishing does not count toward these build caps.
+Monthly calls include API calls, builds, storage operations and SQL rows read and written. Key-value, file and SQL calls share 500 storage operations per request on Free, 10,000 on paid plans (a read or SQL statement counts 1, a batch one per statement; a write, list or delete counts 10 per key) and are charged to monthly calls in the same proportion, except that a file write is charged 20, an upload through a link 30, and a key-value write or delete that changes the storage the vibe has reserved 12 more. Each preview build and each publish counts as about 2,222 calls on Free or 833 on Pro and Pro+ against the monthly allowance. Preview builds also count toward the hourly and daily build caps; publishing does not count toward these build caps.
 MCP `usage` returns the plan's call cost for each preview build or publish as `monthlyCalls.buildCallEquivalent`; `vibe status --plan` prints the same cost.
 At the monthly allowance, `usage` reports `monthlyCalls.paused: true` and `monthlyCalls.pauseMessage`; its text and `vibe status --plan` name the paused operations, UTC reset date, and how to upgrade or wait. `create_vibe` and `vibe init` include the same warning in their creation notes. Creation still uses a vibe slot; builds remain paused. No pause warning appears under the allowance. An unavailable ledger leaves the status unknown unless the existing budget verdict keeps the account paused.
 
@@ -34,15 +34,34 @@ Store JSON strings under colon-separated keys (`items:<id>`). Reads and
 value holds at most 7 MiB (7,340,032 bytes); store larger data as a file
 (`env.VIBE_R2`, Pro) or split it across keys. `cacheTtl` is accepted and has
 no effect. `list()` returns at most 1,000 keys a page and can return a short
-page with `list_complete: false`, so follow `cursor` until `list_complete`:
+page with `list_complete: false`, so follow `cursor` until `list_complete`.
+
+`get(keys)` with an array reads up to 100 keys as one storage operation and
+returns a `Map` from key to value, `null` for a missing or expired key. It takes
+the types `text` (default) and `json`; `getWithMetadata(keys)` returns
+`{ value, metadata }` per key. One such read returns at most 8 MiB, keys and
+metadata included; a larger one throws and returns nothing, so read such a group
+in halves:
 
 ```javascript
+async function readGroup(env, keys) {
+  try {
+    return [...(await env.VIBE_STORAGE.get(keys, 'json')).values()];
+  } catch (error) {
+    if (keys.length === 1 || !error.message.includes('8 MiB')) throw error;
+    const half = keys.length >> 1;
+    return [...await readGroup(env, keys.slice(0, half)), ...await readGroup(env, keys.slice(half))];
+  }
+}
+
 async function loadAll(env, prefix) {
   const records = [];
   let cursor;
   do {
     const page = await env.VIBE_STORAGE.list({ prefix, cursor });
-    records.push(...await Promise.all(page.keys.map(async (k) => JSON.parse((await env.VIBE_STORAGE.get(k.name)) || 'null'))));
+    for (let i = 0; i < page.keys.length; i += 100) {
+      records.push(...await readGroup(env, page.keys.slice(i, i + 100).map((k) => k.name)));
+    }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
   return records.filter(Boolean);
@@ -134,8 +153,7 @@ video, PDFs, plain text and fonts display inline; anything else is a download
 (HTML, SVG and XML as plain text). Preview and production have separate files.
 `/files/` is reserved on every vibe, Free included: the platform answers it (a
 key with nothing stored is 404 `File not found`), so a `files/` folder in the
-project is never served. Each read counts as a request against the vibe's daily
-and monthly limits.
+project is never served. Each read counts as a fraction of a call.
 
 **Uploading from the browser:** a page sends a file without passing it through
 the worker with a one-time upload link the worker mints:
@@ -188,6 +206,8 @@ shows how a file is served.
 ```javascript
 /**
  * @mcp-expose
+ * @mcp-title Add a bookmark
+ * @mcp-hints additive closed-world
  * @description Create a bookmark
  * @param {string} url - The URL to bookmark
  * @param {string} [title] - Optional title
@@ -200,6 +220,12 @@ async function create_bookmark(url, title, rating, env) { /* ... */ }
   `vibe status` through the CLI shows the count. Put `env` last in its parameters.
 - `[name]` marks an optional parameter; types are `string`, `number`, `boolean`,
   `object`, `array`.
+- `@mcp-title` (a display name) and `@mcp-hints`, each on its own comment line, are
+  optional and go to the MCP client as advice. Hints: `read-only`; `additive` (only
+  adds) or `destructive` (changes or removes what is there); `idempotent`
+  (a repeat changes nothing more); `closed-world` (stays inside the vibe) or
+  `open-world` (reaches outside services). State only what is true: a client may skip asking the user before a `read-only` tool. A bad hint drops
+  the tool's hints, and `vibe dev` says why.
 - The platform decides who can write; annotations don't control access.
 
 ## Endpoints for machines (webhooks, cron)
