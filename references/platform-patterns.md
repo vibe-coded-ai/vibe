@@ -3,64 +3,54 @@
 ## Access and owner checks
 
 New vibes start with visibility private and interaction policy invite_only. Publishing does not change these access settings.
-On private vibes, anonymous requests receive 401 before the worker runs, including webhook and cron requests (browsers are sent to sign in). A host with no build yet answers 404 to everyone (production until the first publish).
-Visibility (private, unlisted, public) and interaction policy (public, public_read, authenticated, invite_only) change only on the website.
-Through MCP, get_vibe returns the manageUrl to give the owner; through the CLI, vibe settings prints the page.
+On private vibes, anonymous requests receive 401 before the worker runs, including webhook and cron requests (browsers are sent to sign in). A host with no build yet answers 404 to everyone.
+Visibility (private, unlisted, public) and interaction policy (public, public_read, authenticated, invite_only) change only when the owner approves in their browser.
+Ask with MCP `set_settings`, or with `change_access` to share the vibe, then give the owner the link.
+The CLI asks with `vibe settings` and `vibe access` and prints the same kind of link. An older CLI cannot ask: it prints a dashboard link.
 Check private vibes as the owner with `vibe call` (MCP: `call_tool`) or `vibe fetch` (MCP: `fetch_page`).
-MCP clients use query_sql and execute_sql for SQL data and worker tools for files; they do not need a CLI, a local credentials file or vibe files.
+MCP clients use read_key_values for key-value data, query_sql and execute_sql for SQL data and worker tools for files; they do not need a CLI.
 
-A vibe's page calls its own /api same-origin; the platform answers CORS preflights before the worker and allows only its own hosts and localhost. From a page on any other origin, a fetch that needs a preflight is refused; a simple GET or POST, a form included, arrives without the visitor's session (a top-level GET link or form keeps it), so it is treated as an anonymous caller and gets what the vibe's policy gives one, a refusal included, and the page's script reads the answer only if the response's CORS headers allow that origin: the worker's, or the platform's for its own hosts and localhost. Server-to-server calls are unaffected.
+A vibe's page calls its own /api same-origin; the platform answers CORS preflights before the worker and allows only its own hosts and localhost. From a page on any other origin, a fetch that needs a preflight is refused; a simple GET or POST, a form included, arrives without the visitor's session (a top-level GET link or form keeps it), so it is treated as an anonymous caller and gets what the vibe's policy gives one, a refusal included. The page's script reads the answer only if the response's CORS headers allow that origin. Server-to-server calls are unaffected.
 
-## Account allowances
+People sign in on each vibe host separately. When `/api` answers the page with 401, show a link to
+`/.well-known/vibe-coded/signin?path=/`.
 
-What counts as an API call, and what the worker can connect to: [plan terms](plan-terms.md).
+## Limits and what uses monthly calls
 
-`usage` reports account-wide key-value, SQL and file storage; SQL includes preview and production databases.
-Outbound `fetch`, outbound WebSocket and `EventSource` are allowed: 5 per request on Free, 20 on Pro, 50 on Pro+. Fetch follows redirects; each hop uses one slot. Builds refuse `cloudflare:sockets`, `node:net`/`net`, `node:tls`/`tls`, `node:module`/`module` (and `createRequire` through it) and non-literal dynamic `import()`, naming the file and line; this covers dependencies and emitted bundles. Default `node:process`/`process` imports work; builds reject process namespace/dynamic imports, `require`, star re-exports and named `getBuiltinModule` imports. A handler must send its first byte within 30 seconds or the platform answers 504. Work registered with `ctx.waitUntil` before returning runs for at most 30 seconds after the response is sent; work still running then is cancelled and its `catch` and `finally` blocks do not run. Its storage calls count against the same per-request budget (see `worker-template.md`). Inbound WebSocket upgrades are refused with HTTP 400.
-A vibe's source holds at most 10,000 files, and one source upload at most 1,000 (counting the paths it deletes). `vibe preview` sends only the files the vibe does not already hold byte for byte, in parts of at most 200, and starts one build once every part is saved; a push cut off partway leaves the build as it was, and the next `vibe preview` sends what is still missing. A re-sent file the vibe already holds is not written again. `push_source` keeps the files it does not name, so through MCP a source grows to 10,000 in batches. One build serves at most 5,000 files and 500 MiB (from `dist/`, or from the project folder when there is no `dist/`); a build past either is refused with a message naming the cap.
-Monthly calls include API calls, builds, storage operations and SQL rows read and written. Key-value, file and SQL calls share 500 storage operations per request on Free, 10,000 on paid plans (a read or SQL statement counts 1, a batch one per statement; a write, list or delete counts 10 per key) and are charged to monthly calls in the same proportion, except that a file write is charged 20, an upload through a link 30, and a key-value write or delete that changes the storage the vibe has reserved 12 more. Each preview build and each publish counts as about 2,222 calls on Free or 833 on Pro and Pro+ against the monthly allowance. Preview builds also count toward the hourly and daily build caps; publishing does not count toward these build caps.
-MCP `usage` returns the plan's call cost for each preview build or publish as `monthlyCalls.buildCallEquivalent`; `vibe status --plan` prints the same cost.
-At the monthly allowance, `usage` reports `monthlyCalls.paused: true` and `monthlyCalls.pauseMessage`; its text and `vibe status --plan` name the paused operations, UTC reset date, and how to upgrade or wait. `create_vibe` and `vibe init` include the same warning in their creation notes. Creation still uses a vibe slot; builds remain paused. No pause warning appears under the allowance. An unavailable ledger leaves the status unknown unless the existing budget verdict keeps the account paused.
+What counts as an API call, the daily limit and outbound connections: [plan terms](plan-terms.md).
 
-Measured key-value, file and SQL storage pauses worker requests and MCP tools past twice the plan's limit, or past the lowest paid limit for storage the plan does not include; HTTP returns 429 with reason storage_quota.
-Owner totals pause all vibes; a SQL database past its pause threshold pauses its environment. At or below that threshold, writes are refused at the plan cap; reads and deletes work, including after downgrades.
-Free space through platform storage APIs or delete an unused vibe. `execute_sql` runs a plain DELETE on any plan, including while storage is paused, unless the database has triggers, the table is a full-text search table, or a foreign key would SET NULL or SET DEFAULT; the refusal names the restriction. An upgrade lifts a pause within a minute.
-Freed key-value and file space usually lifts it within a minute too; SQL database space is measured hourly. Static assets and file reads keep their usual gates.
+- **Storage operations per request:** 500 on Free, 10,000 on paid plans, shared by key-value, files and SQL. A read or SQL statement counts 1 (a batch, one per statement); a write or a deleted key counts 10, and so does each page of a list.
+- **Monthly calls** pay for the same operations in proportion, except that a file write is charged 20, an upload through a link 30, and a key-value write or delete 12 more each time it changes the storage the vibe has reserved. SQL rows read and written are charged too.
+- **A build or a publish** counts as about 2,222 monthly calls on Free, 833 on Pro and Pro+. Preview builds also count toward the hourly and daily build caps.
+- **Outbound** `fetch`, WebSocket and `EventSource`: 5 per request on Free, 20 on Pro, 50 on Pro+; each redirect uses one more. Builds refuse raw sockets, `node:module` and an `import()` whose name is not a literal string, in dependencies too.
+- **Time:** a handler must send its first byte within 30 seconds or the platform answers 504; a write it started may still finish. A streamed response is cut off 120 seconds after the request began, an outbound WebSocket at 140. CPU time per request is 50 ms on Free, 200 ms on paid plans. For work after the response, see [worker-template.md](worker-template.md).
+- **Caching saves no calls:** no shared cache keeps a worker's responses, and key-value ignores `cacheTtl`. Files the build serves use no calls.
+- **Inbound WebSockets** are refused; poll an `/api` route instead.
+- **Source:** at most 10,000 files, 10 MB each, 50 MB together on Free and 500 MB on paid plans. `push_source` takes at most 1,000 paths at a time and keeps the files it does not name. One build serves at most 5,000 files and 500 MiB.
+
+`usage` shows monthly calls and storage for the account, preview and production together, and what is paused; `vibe status --plan` shows calls and, for up to ten vibes, each one's storage, not the account total. At the plan's storage limit writes are refused, while reads and deletes work. Past twice the limit (or, for storage the plan does not include, past the lowest paid limit) requests to the worker get a 429 and tool calls an error until space is freed (most `execute_sql` DELETEs still run; SQL space is measured hourly) or the plan is upgraded.
 
 ## Key-value storage (`env.VIBE_STORAGE`, every plan)
 
-Store JSON strings under colon-separated keys (`items:<id>`). Reads and
-`list()` see every earlier write, so "add, then list" needs nothing extra. A
-value holds at most 7 MiB (7,340,032 bytes); store larger data as a file
-(`env.VIBE_R2`, Pro) or split it across keys. `cacheTtl` is accepted and has
-no effect. `list()` returns at most 1,000 keys a page and can return a short
-page with `list_complete: false`, so follow `cursor` until `list_complete`.
+Store JSON strings under colon-separated keys (`items:<id>`). `get()` and `list()` see every
+earlier write. A value holds at most 7 MiB (7,340,032 bytes); store larger data as a file or
+split it across keys. `list()` returns at most 1,000 keys a page and can return a short page, so
+follow `cursor` until `list_complete`.
 
-`get(keys)` with an array reads up to 100 keys as one storage operation and
-returns a `Map` from key to value, `null` for a missing or expired key. It takes
-the types `text` (default) and `json`; `getWithMetadata(keys)` returns
-`{ value, metadata }` per key. One such read returns at most 8 MiB, keys and
-metadata included; a larger one throws and returns nothing, so read such a group
-in halves:
+`get(keys)` reads up to 100 keys as one storage operation and returns a `Map` from key to value,
+`null` for a missing or expired key; `getWithMetadata(keys)` gives `{ value, metadata, version }` per key.
+The types are `text` (default) and `json`. One such read returns at most 8 MiB and throws past
+that: read large values fewer at a time (the `tools` template's `readGroup` halves the group).
 
 ```javascript
-async function readGroup(env, keys) {
-  try {
-    return [...(await env.VIBE_STORAGE.get(keys, 'json')).values()];
-  } catch (error) {
-    if (keys.length === 1 || !error.message.includes('8 MiB')) throw error;
-    const half = keys.length >> 1;
-    return [...await readGroup(env, keys.slice(0, half)), ...await readGroup(env, keys.slice(half))];
-  }
-}
-
 async function loadAll(env, prefix) {
   const records = [];
   let cursor;
   do {
     const page = await env.VIBE_STORAGE.list({ prefix, cursor });
     for (let i = 0; i < page.keys.length; i += 100) {
-      records.push(...await readGroup(env, page.keys.slice(i, i + 100).map((k) => k.name)));
+      const names = page.keys.slice(i, i + 100).map((k) => k.name);
+      records.push(...(await env.VIBE_STORAGE.get(names, 'json')).values()); // fails past 8 MiB; the tools template splits such a group
     }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
@@ -68,74 +58,139 @@ async function loadAll(env, prefix) {
 }
 ```
 
-Need queries across fields? Use SQL.
+To inspect stored data as the owner, use `read_key_values`: `prefix` lists key names, `keys`
+returns their values (`production: true` for the published vibe). Don't add an admin
+tool for this: anyone the access settings let in could call it.
+
+### Rules that must hold when two people save at once
+
+Reading, checking, then saving is unsafe: two calls can both pass the check and the last save wins.
+On Pro, use one SQL statement (below). For one key-value record (a stock count, a balance in whole
+cents), save with `ifVersion`, which throws if it changed since the read:
+
+```javascript
+for (let i = 0; i < 5; i++) {
+  const { value: item, version } = await env.VIBE_STORAGE.getWithMetadata(key, 'json');
+  if (!item || item.stock < 1) return { success: false, error: 'Sold out' };
+  try {
+    await env.VIBE_STORAGE.put(key, JSON.stringify({ ...item, stock: item.stock - 1 }), { ifVersion: version });
+    return { success: true };
+  } catch (e) { if (e.code !== 'KV_CONFLICT') throw e; } // read it again
+}
+return { success: false, error: 'Busy, try again' };
+```
+
+`ifVersion: null` saves only a new key. If a reply is lost, the save may have landed: keep the order's id in the
+record and check it first, or a repeat sells twice. `vibe dev` needs CLI 0.14.0.
+
+**No double booking:** keep all of one item's bookings in one record and use the same loop. The first booking
+finds no record, so `version` is null:
+
+```javascript
+const { value, version } = await env.VIBE_STORAGE.getWithMetadata(`bookings:${item}`, 'json');
+const bookings = value || [];
+if (bookings.some((b) => b.from <= to && from <= b.to)) return { success: false, error: 'Those dates are booked' };
+const next = [...bookings, { id: crypto.randomUUID(), from, to, who }];
+await env.VIBE_STORAGE.put(`bookings:${item}`, JSON.stringify(next), { ifVersion: version });
+```
+
+First check that `from` and `to` are `YYYY-MM-DD` and in order. Moving or cancelling a booking is the same
+save. `ifVersion` covers one record: put everything a rule compares in that record, or use SQL.
+
+### CLI only: key-value data on the live vibe
+
+`vibe kv ls [<prefix>]` and `vibe kv get <key>` do the same, with `--production` for the published vibe.
 
 ## SQL (`env.VIBE_D1`, Pro or Pro+)
 
 Preview and production have separate databases; preview starts empty.
-On Free, `env.VIBE_D1` is bound but every call throws an error with
-`code: 'ENTITLEMENT_EXCEEDED'`, so `if (env.VIBE_D1)` does not detect the plan;
-catch that error, or keep Free data in key-value storage. A vibe downgraded to
-Free keeps its database: reads and deletes work (with triggers present, only SELECT and DROP TRIGGER), and statements that add data throw that error.
+On Free every call throws an error with `code: 'ENTITLEMENT_EXCEEDED'`; the binding is still there, so
+`if (env.VIBE_D1)` does not detect the plan. A vibe downgraded to Free keeps its database: reads and
+deletes work (with triggers present, only SELECT and DROP TRIGGER), and statements that add data throw that error.
 
-```javascript
-async function _ensureTable(env) {            // call from write paths only; no "done" flag
-  await env.VIBE_D1.prepare(`CREATE TABLE IF NOT EXISTS items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`).run();
-}
+An existing vibe gets a database at the next build whose worker uses `env.VIBE_D1`.
 
-// Write
-await _ensureTable(env);
-await env.VIBE_D1.prepare('INSERT INTO items (name) VALUES (?)').bind(name).run();
+Tables are made and changed by files named `migrations/NNNN_name.sql` (lowercase letters, digits,
+underscores), numbered from 0001 with no gaps. They run in order, each once per database:
 
-// Read: a read before the first write finds no table, which means empty
-let rows;
-try {
-  rows = (await env.VIBE_D1.prepare('SELECT * FROM items ORDER BY created_at DESC').all()).results;
-} catch (err) {
-  if (/no such table:\s*(?:main\.)?items\b/i.test(String(err?.message))) rows = [];
-  else throw err;
-}
+```sql
+-- migrations/0001_create_items.sql
+CREATE TABLE items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 ```
 
-Use `.prepare(...).run()` / `.all()`, `.first()` or `.batch()` for SQL; `.raw()`, `.exec()` and `.dump()` are refused, and each `prepare` takes one statement.
+```javascript
+const { meta } = await env.VIBE_D1.prepare('INSERT INTO items (name) VALUES (?) ON CONFLICT (name) DO NOTHING').bind(name).run();
+// meta.changes: rows changed, 0 if the name was taken. meta.last_row_id: the new row's id, only when one was added.
+const { results } = await env.VIBE_D1.prepare('SELECT * FROM items ORDER BY created_at DESC').all();
+```
 
-To inspect stored data as the owner, run one SELECT with `query_sql`; to fix
-rows, run one INSERT, UPDATE, DELETE or REPLACE with `execute_sql`
-(`production: true` for the published database). Do this rather than adding an admin tool to the vibe, which anyone
-the vibe's access settings let in could call. Schema changes (CREATE, ALTER,
-DROP, PRAGMA) are refused: make those in the worker's code. When the account's
-storage is full, DELETE still runs, so it can free space. To list tables, run
+- A preview build runs new files on the preview database, publish on production, and `vibe dev`
+  on the local one, at start and when you save one. They run before the new code goes live; if
+  one fails, all of that file is undone, the files before it stay, and the deployed code keeps serving.
+  Seed data goes in another folder: a file here also runs on production.
+- CLI versions before 0.14.0 (`vibe --version`) leave these files out of a preview and don't run
+  them locally. Update the CLI, or send them with MCP `push_source`.
+- Never edit, rename or remove a file that ran. Fix a mistake with the next number. If no copy
+  is left, get it back from the live build with MCP `get_source` (`migrations: "preview"` or
+  `"production"`) or `vibe source --migrations [--production]`. Both name any file the build lacks.
+- If a file that ran on preview must change because it fails on production's rows, empty the preview
+  with `reset_preview_database`, edit the file and build again. It deletes every table and row
+  there, so ask the user first. `vibe dev --reset` is the local version and also erases local
+  key-value data and files.
+- Once a file has run, the worker can't create, alter or drop tables.
+- A database whose tables the worker created can't switch to files: keep
+  `CREATE TABLE IF NOT EXISTS` there, or start a new vibe.
+- Fill large tables from the worker, in parts, not in a file.
+- The old code still runs while a file does, so drop a column or table in two publishes: first
+  the code that stops using it, then the file. Dropping a table also deletes the rows that
+  reference it with `ON DELETE CASCADE`.
+
+To add a column to a table the worker created, look first; SQLite has no `ADD COLUMN IF NOT EXISTS`:
+
+```javascript
+// After the table's CREATE TABLE IF NOT EXISTS
+const { results } = await env.VIBE_D1.prepare("SELECT 1 FROM pragma_table_info('items') WHERE lower(name) = 'rating'").all();
+if (!results.length) await env.VIBE_D1.prepare('ALTER TABLE items ADD COLUMN rating INTEGER').run();
+```
+
+**Don't use SQL errors as control flow.** A statement that fails while it runs, such as an insert
+that breaks a UNIQUE rule, is charged about 2,000 monthly calls, as is each statement of a failed
+batch: write `ON CONFLICT`, as above.
+
+**A rule that must hold when two people save at once** goes in the one statement that writes, never in a
+SELECT before it. Check the inputs first (`YYYY-MM-DD` dates in order, quantities above zero).
+`meta.changes` is 0 when the rule refused it:
+
+```javascript
+await env.VIBE_D1.prepare('UPDATE stock SET qty = qty - ?1 WHERE sku = ?2 AND qty >= ?1').bind(n, sku).run();
+await env.VIBE_D1.prepare(`INSERT INTO bookings (id, item, from_date, to_date) SELECT ?1, ?2, ?3, ?4
+  WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE item = ?2 AND from_date <= ?4 AND to_date >= ?3)`)
+  .bind(crypto.randomUUID(), item, from, to).run();
+```
+
+Writes that belong together go in one `.batch([...])`: if a statement fails, none apply. One that changes 0
+rows has not failed, so it does not undo the others. When the results are over the size limit or the answer is
+lost, the writes may have been made: check before trying again.
+
+Always `.bind()` values. Run statements with `.run()`, `.all()`, `.first()` or `.batch()`; `.raw()`, `.exec()` and `.dump()`
+are refused, and each `prepare` takes one statement.
+
+To inspect stored data as the owner, run one SELECT with `query_sql`; to fix rows, run one INSERT,
+UPDATE, DELETE or REPLACE with `execute_sql` (`production: true` for the published database). To list tables, run
 `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'`; for a table's
-columns, `SELECT * FROM pragma_table_xinfo('items')`. Put values in `params` for `?`
-placeholders; numbers bind as numbers, so send a value for a TEXT column as a
-string (`"42"`, not `42`), and pass a whole number past 9007199254740991 as a
-string. The answer is the
-column names and one JSON array per row, so same-named columns both show.
+columns, `SELECT * FROM pragma_table_xinfo('items')`. Put values in `params` for `?` placeholders. Numbers bind as
+numbers, so send a value for a TEXT column as a string (`"42"`), and a whole number past 9007199254740991 too.
 call_tool still exercises the worker's own SQL tools.
 
 ### CLI only: SQL on live data
 
-`vibe sql "<statement>"` is the same tool: read-only, or `--write` for what
-`execute_sql` does; `--production`, `--params '[...]'`. `vibe dev seed <file.sql>` applies a SQL file to the local database.
+`vibe sql "<statement>"` is the same tool: read-only, or `--write` for what `execute_sql` does; `--production`, `--params '[...]'`.
+`vibe sql --reset-preview --force` is `reset_preview_database`. `vibe dev seed <file.sql>` applies a SQL file to the local database.
 
 ## Files (`env.VIBE_R2`, Pro or Pro+)
-
-On Free, `env.VIBE_R2` is bound but `put` and `createUploadUrl` throw an error with
-`code: 'ENTITLEMENT_EXCEEDED'` (a 403 if uncaught), so `if (env.VIBE_R2)` does not
-detect the plan; catch that error. Reads, lists, download links and deletes work on
-Free, so a vibe downgraded to Free keeps reading and deleting its files:
-
-```javascript
-try { await env.VIBE_R2.put(key, bytes); }
-catch (e) { if (e.code === 'ENTITLEMENT_EXCEEDED') return { success: false, error: 'File storage needs Pro' }; throw e; }
-```
-
-Static/source uploads accept only web asset extensions (html, htm, css, js, mjs, ts/tsx/jsx, vue, svelte, json/xml/yaml/yml/toml/csv/tsv, images, fonts, md/txt/pdf, gitignore/npmrc/nvmrc, lock/map) and named extensionless project files; any other file type goes to file storage and is served from `/files/<key>`.
-
-In the worker:
 
 ```javascript
 await env.VIBE_R2.put('uploads/logo.png', bytes, { httpMetadata: { contentType: 'image/png' } });
@@ -145,61 +200,52 @@ const { objects } = await env.VIBE_R2.list({ prefix: 'uploads/' });
 await env.VIBE_R2.delete('uploads/logo.png');
 ```
 
-**Serving:** every stored object is reachable at `/files/<key>` on the vibe's
-own origin, under the vibe's visibility and interaction settings, so an
-`<img src="/files/uploads/logo.png">` or `<video src="/files/clips/intro.mp4">`
-just works and the browser can seek (range requests) and cache. Images, audio,
-video, PDFs, plain text and fonts display inline; anything else is a download
-(HTML, SVG and XML as plain text). Preview and production have separate files.
-`/files/` is reserved on every vibe, Free included: the platform answers it (a
-key with nothing stored is 404 `File not found`), so a `files/` folder in the
-project is never served. Each read counts as a fraction of a call.
+Save each upload under a new key, then delete the old file: a stream or Blob that overflows your
+storage is deleted after it has replaced the file.
 
-**Uploading from the browser:** a page sends a file without passing it through
-the worker with a one-time upload link the worker mints:
+On Free, `put` and `createUploadUrl` throw an error with `code: 'ENTITLEMENT_EXCEEDED'` (a 403 if
+uncaught); reads, lists, download links and deletes work.
+
+**Serving:** every stored object is reachable at `/files/<key>` on the vibe's own origin, under the
+vibe's visibility and interaction settings, with range requests. Images, audio, video, PDFs,
+plain text and fonts display inline; anything else is a
+download (HTML, SVG and XML as plain text). Preview and production have separate files. A `files/`
+folder in the project is never served.
+
+On a public or unlisted vibe, `authenticated` does not protect `/files/`: anyone with the address can
+read a file. Keep confidential files on a private or `invite_only` vibe.
+
+**Uploading from the browser:** the worker mints a one-time link and the page PUTs the file to it:
 
 ```javascript
-// Worker tool
-async function upload_url(key, contentType, contentLength, env) {
-  return { success: true, data: await env.VIBE_R2.createUploadUrl(key, { contentType, contentLength, ttl: 300 }) };
+// A worker tool: annotate and route it like the others
+async function upload_url(contentType, contentLength, env) {
+  const key = `uploads/${crypto.randomUUID()}`;
+  const link = await env.VIBE_R2.createUploadUrl(key, { contentType, contentLength, ttl: 300 });
+  return { success: true, data: { key, ...link } };
 }
-// Frontend: get the URL, PUT the file to it, then show it from /files/<key>
+// Frontend: after the PUT, show it from /files/<key>
 ```
 
-`createUploadUrl` returns `{ url, expiresAt }` (`expiresAt` in Unix seconds): a link on the vibe's own host
-that takes one PUT of exactly `contentLength` bytes (required, at most 100 MB)
+`createUploadUrl` returns `{ url, expiresAt }` (`expiresAt` in Unix seconds): a link that takes
+one PUT of exactly `contentLength` bytes (required, at most 100 MB)
 before `expiresAt` (`ttl` at most 600 seconds). A second PUT, a different size
 or, when `contentType` was given, a different Content-Type is refused with a
-JSON `error`, and the link is spent; mint a new one. The upload counts against
-file storage when it arrives (402 when storage is full). The worker decides who
-may upload and to which key; a worker that cares about the type checks the
-first bytes, and `/files/<key>` serves scriptable types as plain text. The page
+JSON `error`, and the link is spent; mint a new one. Full storage answers 402. The worker decides
+who may upload and to which key; if the type matters, check the first bytes. The page
 PUTs to its own origin, so no CORS setup is needed.
 
 **Downloading outside the page** (a script, another server): the worker
-mints `createDownloadUrl(key)`, a `/files/<key>?exp=…&kid=…&sig=…` link on the vibe's
-own host that lasts at most 120 seconds. Until then anyone holding it can open
-whatever is stored under that name with GET or HEAD, whatever the vibe's access
-settings; each open counts as a file read. A page does not need this: use `/files/<key>`.
+mints `createDownloadUrl(key)`, a link that lasts at most 120 seconds. Until then anyone holding it
+can open whatever is stored under that name, whatever the vibe's access settings.
 
 Through MCP, expose file operations as worker tools and
-invoke them with call_tool. For an operation the worker does not expose, add an
-@mcp-expose tool, push_source (it waits for the build), then call_tool.
+invoke them with call_tool. To add an operation, push_source a new tool, then call_tool.
 
 ### CLI only: file commands
 
-From a terminal with the CLI installed and signed in, use `vibe files upload|download|ls|rm|url` (MCP: expose a worker tool and invoke it with call_tool).
-These default to production's files; add `--preview` for the preview tree.
-`vibe files url <key>` prints the file's `/files/<key>` link on the vibe and who can open it.
-`vibe files url <key> --expires 7d` (30m, 12h, at most 7d) prints a link anyone can open until it expires, even on a private vibe; it opens only that file. `vibe dev` refuses `createDownloadUrl` and `createUploadUrl`; test them on preview.
-The preview host serves the preview tree and the production host the production tree; upload to both when a page needs the file in both.
-`vibe files usage` (MCP: get_vibe's `r2BytesUsed`) reports file storage across both trees; account `usage` reports key-value, SQL and file storage.
-Uploads through a link and the worker's `put()` writes count toward account `usage` as soon as they complete; get_vibe's `r2BytesUsed` is the hourly scan's per-vibe figure.
-
-**Check a private vibe with curl:** the token in `~/.vibe-coded/credentials.json`
-works on the vibe host as `Authorization: Bearer <token>`, the same as the API.
-POST to `/api/<tool>` works the same way. `vibe fetch --headers /files/<key>` (MCP: fetch_page returns headers)
-shows how a file is served.
+`vibe files url <key>` prints the file's `/files/<key>` link; `--expires 7d` (at most 7d) prints one anyone can open until then, even on a private vibe.
+`vibe dev` refuses `createDownloadUrl` and `createUploadUrl`; test them on preview.
 
 ## MCP tool annotations
 
@@ -216,32 +262,55 @@ shows how a file is served.
 async function create_bookmark(url, title, rating, env) { /* ... */ }
 ```
 
-- `@mcp-expose` alone makes the function a tool; get_vibe through MCP or
-  `vibe status` through the CLI shows the count. Put `env` last in its parameters.
+- `@mcp-expose` lists the function as a tool, only in the root worker file. The worker must also
+  answer `POST /api/<function name>` ([worker-template.md](worker-template.md)). Put `env` last.
 - `[name]` marks an optional parameter; types are `string`, `number`, `boolean`,
-  `object`, `array`.
-- `@mcp-title` (a display name) and `@mcp-hints`, each on its own comment line, are
-  optional and go to the MCP client as advice. Hints: `read-only`; `additive` (only
-  adds) or `destructive` (changes or removes what is there); `idempotent`
-  (a repeat changes nothing more); `closed-world` (stays inside the vibe) or
-  `open-world` (reaches outside services). State only what is true: a client may skip asking the user before a `read-only` tool. A bad hint drops
-  the tool's hints, and `vibe dev` says why.
-- The platform decides who can write; annotations don't control access.
+  `object`, `array` and lists such as `string[]`, whose items are not checked.
+- `@mcp-title` (a display name) and `@mcp-hints` are optional, each on its own line. Hints:
+  `read-only`; `additive` (only adds) or `destructive` (changes or removes what is there);
+  `idempotent` (a repeat changes nothing more); `closed-world` (stays inside the vibe) or
+  `open-world` (reaches outside services). State only what is true: a client may skip asking the
+  user before a `read-only` tool. One bad hint drops them all, and `vibe dev` says why.
+- Annotations don't control access.
+
+## What the platform does not do for you
+
+- **The `x-vibe-user-slug` header names the vibe's owner,** never the caller, and MCP calls do not carry it. To
+  record who did something, use [`VIBE_CALLER`](#who-is-calling); a name taken as a parameter is only what the caller said.
+- **It never runs a `scheduled` handler.** Work out what is due or overdue when someone
+  asks, or have an outside service call a webhook (next section).
+- **It does not push changes to an open page.** The person's AI changes the data too: load it again
+  when the page is shown (`visibilitychange`). Each reload uses monthly calls: if you also use a timer, stop it while
+  `document.hidden`.
+- **It has no self-service restore.** The owner can keep a copy with `read_key_values` or `query_sql`;
+  both cut a long answer short and say so.
+
+## Who is calling
+
+`await env.VIBE_CALLER.get()` returns `{ id, role }` for a signed-in person, on a page, `/api` or MCP, and
+`null` when no one is signed in; call it inside the handler, on that request's `env`, and keep no answer for
+another request. `id` is the same each time that person returns, on preview and production,
+and different in every other vibe; it is never their name or email, so ask for a name if you show one. `role` is
+`owner`, `admin`, `writer`, `viewer`, or `null` for someone not invited. Store `id` beside what a person saves
+and compare it on the server; never accept an id as a parameter. It throws when the platform can't check
+who is calling: let the request fail, and don't treat that as signed out. Each call counts as one storage read.
+A person must be able to write for the vibe to save anything for them. Locally you are a made-up owner;
+`vibe dev --as maria` is someone else, and `--as anonymous` no one.
 
 ## Endpoints for machines (webhooks, cron)
 
-For people, rely on the vibe's visibility, interaction and invites.
-MCP tool calls pass the same gate, so a tool needs no password or token argument; one would land in the client's call log.
-For anonymous webhooks or cron, the owner must choose public or unlisted visibility and public interaction on the website, then protect the endpoint with a dedicated secret.
-A worker token cannot bypass the platform's access gate. Gate the endpoint with
-the token stored as a secret, sent in an
-`X-Webhook-Token` header. Authorization and Cookie never reach your worker;
-provider signature headers (Stripe, Svix…) and any `X-Webhook-*` header do.
-A cookie your page script sets for the whole `vibe-coded.app` domain is
-readable by other vibes' pages there: keep secrets and sessions out of page-script cookies.
+People and MCP clients pass the vibe's access settings, so a tool needs no password or token argument.
+For anonymous webhooks or cron, ask for public or unlisted visibility and public interaction, then protect the endpoint with a dedicated secret,
+sent in an `X-Webhook-Token` header. **Public interaction opens every other route too:** anyone can then
+read, add, change and delete through the vibe's tools at `/api`. Give the webhook a vibe of its own, with
+no tool that writes and nothing private to read. Authorization and Cookie never reach your worker; provider
+signature headers (Stripe, GitHub, Slack, Svix…) and any `X-Webhook-*` header do. Most other headers
+are dropped (`Idempotency-Key`, `If-Match`, `X-GitHub-Event`): put such values in the URL, the body or an
+`X-Webhook-*` header. A worker's `Set-Cookie`
+never reaches the browser, and a cookie the page sets for the whole `vibe-coded.app` domain is readable
+by other vibes: keep secrets and sessions out of cookies.
 
 ```javascript
-// Create SYNC_TOKEN with set_secret through MCP or vibe secrets create through the CLI.
 async function _checkToken(request, env) {
   const expected = await env.VIBE_SECRETS.get('SYNC_TOKEN');
   if (!expected) return false;                 // fail closed if unset
@@ -253,33 +322,31 @@ async function _checkToken(request, env) {
 }
 ```
 
-Use a dedicated secret (not the user's CLI token), and never echo it in responses
-or logs. Keys the worker calls out with (Stripe, OpenAI) are also secrets, read
-with `await env.VIBE_SECRETS.get('NAME')` inside the handler on each request: it
-returns null for a name the vibe has none of and throws in a read-only request.
-Don't keep a secret, or a client built from one, at module scope.
+Never echo a secret in responses or logs. Keys the worker calls out with (Stripe, OpenAI) are also secrets.
+Read each with `await env.VIBE_SECRETS.get('NAME')` inside the handler on each request, never at module
+scope, nor a client built from one: it would outlive a changed secret and the check for read-only
+requests. `get` returns null for a name the vibe has none of and throws on Free or in a read-only request.
 
 ### Webhook inbox recipe
 
 1. Add a root worker route for `POST /webhooks/inbox`, outside `/api`. Check
-   `await _checkToken(request, env)` above before storing the payload or making outbound
-   calls; reject a missing or invalid token before any side effect.
-2. Create `SYNC_TOKEN` with MCP `set_secret` or CLI `vibe secrets create SYNC_TOKEN`.
-   Have the sender supply that dedicated secret in `X-Webhook-Token`.
+   `await _checkToken(request, env)` and reject a bad token before any side effect.
+2. Create `SYNC_TOKEN`: CLI `vibe secrets create SYNC_TOKEN`, or MCP `set_secret` after `list_secrets`
+   shows the name is free, since it replaces an existing value. Test with a throwaway value: the
+   probes below record it. Before real use the user replaces it with `vibe secrets update SYNC_TOKEN`.
 3. Build with MCP `push_source` or CLI `vibe preview`. Probe the route as the owner
    with MCP `fetch_page` (`method: "POST"`, `headers`, `body`) or CLI
-   `vibe fetch /webhooks/inbox --method POST --header 'X-Webhook-Token: <dedicated secret>' --data '<payload>'`.
-   An owner probe does not prove anonymous access.
-4. **Website step:** give the owner `get_vibe`'s `manageUrl` (CLI: `vibe settings`).
-   For a public webhook inbox that stores messages, the owner chooses public or
-   unlisted visibility and public interaction on that page. Neither MCP nor the
-   CLI changes these settings; publishing does not change them either.
-5. Publish with MCP `publish` or CLI `vibe publish`, then verify an anonymous
-   server-to-server POST with the dedicated header. Preview data does not carry
-   to production; check the stored message in production.
+   `vibe fetch /webhooks/inbox --method POST --header 'X-Webhook-Token: <throwaway value>' --data '<payload>'`.
+4. Publish when the user asks, **before** the next step: the settings apply at once to whatever is
+   serving, and an older worker without the check would be open. The old build can serve for some
+   seconds after a publish, so first see production refuse the owner probe without the header.
+5. **Approval step:** ask for public or unlisted visibility and public interaction with MCP
+   `set_settings`, or `vibe settings --visibility unlisted --interaction public`, and give the owner
+   the link: nothing changes until they approve it in their browser.
+6. Verify an anonymous POST with the header, and one without it, on production; check the stored
+   message there.
 
-For a user vibe with public or unlisted visibility, an anonymous POST to this
-non-`/api` route has the following capabilities:
+What an anonymous POST to this non-`/api` route can do on a public or unlisted vibe:
 
 | Interaction policy | Anonymous `POST /webhooks/inbox` |
 |---|---|
@@ -287,11 +354,6 @@ non-`/api` route has the following capabilities:
 | `authenticated` | Reaches this non-`/api` route in read mode: storage writes and secret reads are refused. `/api` routes require sign-in, and a signed-in caller without a grant gets read mode on both. |
 | `public_read` | Reaches the worker in read mode: storage writes and secret reads are refused. Outbound fetches still run. |
 | `invite_only` | Receives 401 before the worker runs. |
-
-Private visibility returns 401 for anonymous requests under every interaction
-policy. A webhook token cannot grant storage writes or reveal secrets in read
-mode. Always verify the token before side effects; `authenticated` alone does
-not authenticate an anonymous caller to a non-`/api` route.
 
 ## URLs
 

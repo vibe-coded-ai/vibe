@@ -238,7 +238,7 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
     '  if [ "$VIBE_TEST_SCENARIO" = mintfail ]; then',
     '    printf \'%s\\n\' \'{"success":false,"error":"Only the owner can connect this vibe"}\'',
     '  else',
-    '    printf \'%s\\n\' \'{"success":true,"token":"conn-tok","jti":"new-jti","expiresAt":"2026-12-26T00:00:00.000Z","url":"https://tester--demo.vibe-coded.app/mcp"}\'',
+    '    printf \'%s\\n\' \'{"success":true,"token":"conn-tok","jti":"new-jti","expiresAt":"2026-12-26T00:00:00.000Z","url":"https://minted--demo.vibe-coded.app/mcp"}\'',
     '  fi',
     'elif [[ "$method" = GET && "$url" == *"/mcp-tokens" ]]; then',
     '  emit \'{"success":true,"url":"https://alice--demo.vibe-coded.app/mcp"}\' 200',
@@ -251,6 +251,8 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
     '  [ "$VIBE_TEST_SCENARIO" = fetch404 ] && { code=404; body="Not found"; }',
     '  if [ -n "$outfile" ]; then printf "%s\\n" "$body" > "$outfile"; else printf "%s\\n" "$body"; fi',
     '  if [ -n "$writeout" ]; then printf "%s" "$code"; fi',
+    'elif [[ "$method" = POST && "$url" == *"/tester/demo/sharing-requests" ]]; then',
+    '  emit \'{"success":true,"request":"req-1","approvalUrl":"https://vibe-coded.ai/approve?request=req-1","expiresIn":3600,"interval":5}\' 201',
     'elif [[ "$method" = GET && "$url" == *"/tester/demo" ]]; then',
     '  emit "$VIBE_TEST_DETAIL_RESPONSE" 200',
     'else',
@@ -363,7 +365,7 @@ function setupDevRuntime(depsDir = 'skill') {
   }));
   writeFileSync(join(project, 'worker.js'), 'export default { fetch() { return new Response("ok"); } };');
 
-  for (const file of ['dev-server.mjs', 'mcp-tools.mjs', 'sql-statements.mjs', 'dispatch-header-policy.mjs', 'static-content-types.mjs', 'static-artifact-paths.js', 'client-adapter.js', 'dev-storage.js', 'r2-keys.js', 'content-type.js', 'outbound-worker.js', 'local-outbound.mjs', 'local-outbound-service.mjs', 'local-storage-host.mjs']) {
+  for (const file of ['dev-server.mjs', 'mcp-tools.mjs', 'sql-statements.mjs', 'dispatch-header-policy.mjs', 'static-content-types.mjs', 'static-artifact-paths.js', 'client-adapter.js', 'd1-migrations.js', 'dev-storage.js', 'r2-keys.js', 'content-type.js', 'outbound-worker.js', 'local-outbound.mjs', 'local-outbound-service.mjs', 'local-storage-host.mjs']) {
     copyFileSync(join(RUNTIME_DIR, file), join(runtimeDir, file));
   }
   // esbuild stub: without bun on PATH the dev server bundles via esbuild; the stub
@@ -376,6 +378,7 @@ function setupDevRuntime(depsDir = 'skill') {
   writeFileSync(join(modules, 'miniflare', 'index.js'), `
     export const convertV4MiniflareOptions = options => options;
     export class Miniflare {
+      async getD1Database() { return { prepare: () => ({ first: async () => null }) }; }
       async dispatchFetch(url) {
         return new URL(url).pathname.startsWith('/files')
           ? new Response('worker files route') : new Response('not found', { status: 404 });
@@ -802,6 +805,7 @@ test('vibe dev drops Authorization, Cookie and unknown headers before the worker
   writeFileSync(join(root, 'skill', 'node_modules', 'miniflare', 'index.js'), `
     export const convertV4MiniflareOptions = options => options;
     export class Miniflare {
+      async getD1Database() { return { prepare: () => ({ first: async () => null }) }; }
       async dispatchFetch(url, init) {
         return Response.json(Object.fromEntries(new Headers(init.headers)));
       }
@@ -870,7 +874,7 @@ async function startDevServer(t, root, runtimeDir, project, env, args = []) {
   await new Promise((resolveStarted, reject) => {
     const timer = setTimeout(() => reject(new Error(`server did not start\n${output}`)), 10000);
     child.stdout.on('data', () => {
-      if (output.includes('Watching worker for changes')) { clearTimeout(timer); resolveStarted(); }
+      if (/Watching worker( and migrations\/)? for changes/.test(output)) { clearTimeout(timer); resolveStarted(); }
     });
     child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`server exited (${code})\n${output}`)); });
   });
@@ -1086,6 +1090,7 @@ for (const [plan, bound, lines] of [
       export const convertV4MiniflareOptions = options => options;
       export class Miniflare {
         constructor(options) { this.options = options.workers?.[0] ?? options; writeFileSync(${JSON.stringify(optionsFile)}, JSON.stringify(options.workers?.[0] ?? options)); }
+        async getD1Database() { return { prepare: () => ({ first: async () => null }) }; }
         async dispatchFetch() { return new Response('not found', { status: 404 }); }
         async getR2Bucket(name) {
           // Real Miniflare throws for a bucket it was not given.
@@ -1860,12 +1865,13 @@ test('vibe preview prints build-limit guidance once and exits non-zero', () => {
 });
 
 test('vibe connect mints a vibe-only token, retires the old one, and registers it with Claude Code', () => {
+  // The mint answers a host the slugs do not make, so the address registered is the mint's.
   const r = runCli('connect', [], 'connected');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.calls, /^POST\thttps:\/\/stub\.invalid\/api\/v1\/vibes\/tester\/demo\/mcp-tokens\t/m);
   assert.match(r.calls, /^DELETE\thttps:\/\/stub\.invalid\/api\/v1\/vibes\/tester\/demo\/mcp-tokens\/old-jti\t/m);
   assert.match(r.calls, /^claude\tmcp remove demo -s user$/m);
-  assert.match(r.calls, /^claude\tmcp add --transport http -s user demo https:\/\/tester--demo\.vibe-coded\.app\/mcp --header Authorization: Bearer conn-tok$/m);
+  assert.match(r.calls, /^claude\tmcp add --transport http -s user demo https:\/\/minted--demo\.vibe-coded\.app\/mcp --header Authorization: Bearer conn-tok$/m);
   assert.match(r.stdout, /Connected 'demo'/);
   assert.match(r.calls, /^claude\tmcp get demo$/m);
   assert.match(r.stdout, /Expires 2026-12-26T00:00:00\.000Z \(no later than your CLI login does\)\. To renew after that: vibe login, then vibe connect\./);
@@ -1881,7 +1887,7 @@ test('vibe connect prints the command when Claude Code is not installed', () => 
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.calls, /^claude\t/m);
   assert.match(r.stdout, /not on PATH/);
-  assert.match(r.stdout, /claude mcp add --transport http -s user demo https:\/\/tester--demo\.vibe-coded\.app\/mcp --header "Authorization: Bearer conn-tok"/);
+  assert.match(r.stdout, /claude mcp add --transport http -s user demo https:\/\/minted--demo\.vibe-coded\.app\/mcp --header "Authorization: Bearer conn-tok"/);
 });
 
 test('vibe connect --print preserves an existing Claude Code token and records the new one', () => {
@@ -2000,7 +2006,7 @@ test('settings help lists every interaction policy including public_read', () =>
 test('nested CLI help never runs the subcommand', () => {
   for (const [command, args, usage] of [
     ['secrets', ['create', '--help'], 'vibe secrets create'],
-    ['access', ['grant', '-h'], 'vibe access grant'],
+    ['access', ['grant', '-h'], 'vibe access list\n +vibe access grant <email>'],
     ['r2', ['upload', '--help'], 'vibe files upload'],
     ['files', ['upload', '--help'], 'vibe files upload'],
     ['dev', ['seed', '--help'], 'vibe dev seed'],
@@ -2012,17 +2018,28 @@ test('nested CLI help never runs the subcommand', () => {
   }
 });
 
-test('web-only refusals print the dashboard link and exit non-zero', () => {
-  for (const [command, args, panel] of [
-    ['settings', ['--visibility', 'public'], 'settings'],
-    ['settings', ['--interaction', 'public_read'], 'settings'],
-    ['access', ['grant'], 'access'],
-    ['delete', [], 'delete'],
+test('delete, which only the dashboard does, prints its link and exits non-zero', () => {
+  const result = runCli('delete', []);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /panel=delete/);
+});
+
+test('an access or settings change with a missing value is refused before any request', () => {
+  for (const [command, args, message] of [
+    ['access', ['grant'], /^Usage: vibe access list\n/],
+    ['access', ['grant', 'sam@example.com', '--role'], /^Error: --role requires a value\n$/],
+    ['settings', ['--visibility'], /^Error: --visibility requires a value\. Nothing was changed\.\n$/],
+    ['settings', ['--interaction', ''], /^Error: --interaction requires a value\. Nothing was changed\.\n$/],
   ]) {
     const result = runCli(command, args);
-    assert.equal(result.status, 1, `${command}: ${result.stderr}`);
-    assert.match(result.stderr, new RegExp(`panel=${panel}`));
+    assert.equal(result.status, 1, `${command} ${args.join(' ')}: ${result.stdout}`);
+    assert.match(result.stderr, message);
+    assert.equal(result.calls, '', `${command} ${args.join(' ')}`);
   }
+  const asked = runCli('access', ['grant', 'sam@example.com']);
+  assert.equal(asked.status, 0, asked.stderr);
+  assert.match(asked.stdout, /https:\/\/vibe-coded\.ai\/approve\?request=req-1\n/);
+  assert.match(asked.calls, /sharing-requests\t\{"kind":"grant","email":"sam@example.com"\}/);
 });
 
 test('signed-out commands point people and agents to vibe login', () => {
@@ -2346,6 +2363,41 @@ test('props local storage enforces the shared ceiling per request, including dir
   await server.stop();
 });
 
+test('vibe dev answers VIBE_CALLER.get as the owner, as a made-up person with --as, and as no one with --as anonymous', async (t) => {
+  if (!existsSync(resolve(RUNTIME_DIR, '../../../src/package.json'))) { t.skip('native runtime dependency lives in the platform repo'); return; }
+  const { root, runtimeDir, project, modules } = setupDevRuntime();
+  useRealMiniflare(modules);
+  writeFileSync(join(project, 'worker.js'), `export default { async fetch(request, env) {
+    return Response.json([await env.VIBE_CALLER.get(), await env.VIBE_CALLER.get('someone else')]);
+  } };`);
+  const caller = async args => {
+    const server = await startDevServer(t, root, runtimeDir, project, { VIBE_DEV_PLAN: 'free' }, ['--generation', 'props', ...args]);
+    if (!server) return null;
+    const [first, second] = await (await fetch(server.base + '/api/who')).json();
+    await server.stop();
+    assert.deepEqual(second, first);
+    return first;
+  };
+  const owner = await caller([]);
+  if (!owner) return;
+  assert.deepEqual({ ...owner, id: null }, { id: null, role: 'owner' });
+  const [maria, again, sam, named] = [await caller(['--as', 'maria']), await caller(['--as', 'maria']), await caller(['--as', 'sam']), await caller(['--as', 'owner'])];
+  assert.deepEqual(again, maria);
+  for (const person of [maria, sam, named]) assert.equal(person.role, null);
+  const ids = [owner, maria, sam, named].map(person => person.id);
+  for (const id of ids) assert.match(id, /^p_[A-Za-z0-9_-]{22}$/);
+  assert.equal(new Set(ids).size, 4);
+  assert.equal(await caller(['--as', 'anonymous']), null);
+});
+
+test('vibe dev --as needs a name', () => {
+  for (const args of [['--as'], ['--as', '--reset'], ['--as', '']]) {
+    const run = spawnSync(process.execPath, [join(RUNTIME_DIR, 'dev-server.mjs'), ...args], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /--as takes a made-up name, or anonymous/);
+  }
+});
+
 test('vibe dev serves .dev.vars through VIBE_SECRETS with the hosted checks, never in env', async (t) => {
   if (!existsSync(resolve(RUNTIME_DIR, '../../../src/package.json'))) { t.skip('native runtime dependency lives in the platform repo'); return; }
   const { root, runtimeDir, project, modules } = setupDevRuntime();
@@ -2360,7 +2412,7 @@ test('vibe dev serves .dev.vars through VIBE_SECRETS with the hosted checks, nev
   if (!server) return;
   const read = async name => (await fetch(`${server.base}/api/read?name=${name}`)).json();
   assert.deepEqual(await read('LOCAL_SECRET'), {
-    keys: ['USER_SLUG', 'VIBE_D1', 'VIBE_ENV', 'VIBE_ID', 'VIBE_R2', 'VIBE_SECRETS', 'VIBE_SLUG', 'VIBE_STORAGE'], inEnv: null, value: 'local-value' });
+    keys: ['USER_SLUG', 'VIBE_CALLER', 'VIBE_D1', 'VIBE_ENV', 'VIBE_ID', 'VIBE_R2', 'VIBE_SECRETS', 'VIBE_SLUG', 'VIBE_STORAGE'], inEnv: null, value: 'local-value' });
   assert.equal((await read('MISSING')).value, null);
   assert.deepEqual(await read('lowercase'), { name: 'TypeError', code: null });
   await server.stop();
@@ -2369,6 +2421,132 @@ test('vibe dev serves .dev.vars through VIBE_SECRETS with the hosted checks, nev
 test('props refuses unknown plans and generations before starting the runtime', () => {
   assert.throws(() => buildMfOptions('/tmp/dev', {}, {}, 8787, 'unknown', 'props'), /requires a known account plan/);
   assert.throws(() => buildMfOptions('/tmp/dev', {}, {}, 8787, 'pro', 'other'), /generation must be current/);
+});
+
+test('vibe dev runs SQL migrations on start and save, protects their tables and replays them on reset', async (t) => {
+  if (!existsSync(resolve(RUNTIME_DIR, '../../../src/package.json'))) { t.skip('native runtime dependency lives in the platform repo'); return; }
+  const { root, runtimeDir, project, modules } = setupDevRuntime();
+  useRealMiniflare(modules);
+  writeFileSync(join(modules, 'chokidar/index.js'), `
+    import assert from 'node:assert/strict';
+    import { readdirSync, statSync, watch } from 'node:fs';
+    import { join } from 'node:path';
+    import { EventEmitter } from 'node:events';
+    // Like chokidar 3, it loses a removed folder until that folder is added again.
+    export default { watch([, dir], { ignored }) {
+      const skips = path => ignored(path, statSync(path));
+      assert.equal(skips(dir), false);
+      assert.equal(skips(join(dir, 'notes.txt')), true);
+      assert.equal(skips(join(dir, 'draft.sql')), true);
+      const events = new EventEmitter();
+      const inode = () => statSync(dir, { throwIfNoEntry: false })?.ino;
+      let watcher, waiting;
+      const open = () => {
+        const opened = inode();
+        watcher = watch(dir, (event, name) => {
+          if (inode() !== opened) {
+            watcher.close();
+            events.emit('unlinkDir', dir);
+          }
+          const path = join(dir, name);
+          const stats = statSync(path, { throwIfNoEntry: false });
+          if (!ignored(path, stats)) events.emit(!stats ? 'unlink' : event === 'rename' ? 'add' : 'change', path);
+        });
+      };
+      open();
+      events.add = path => {
+        assert.equal(path, dir);
+        waiting = setInterval(() => {
+          if (!inode()) return;
+          clearInterval(waiting);
+          open();
+          for (const name of readdirSync(dir)) events.emit('add', join(dir, name));
+        }, 20);
+      };
+      events.close = () => { clearInterval(waiting); watcher.close(); };
+      return events;
+    } };
+  `);
+  const dir = join(project, 'migrations');
+  mkdirSync(dir);
+  const first = 'CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);';
+  writeFileSync(join(dir, '0001_x.sql'), first);
+  writeFileSync(join(dir, 'draft.sql'), 'unfinished');
+  writeFileSync(join(dir, 'notes.txt'), 'notes');
+  writeFileSync(join(project, '.vibeignore'), 'migrations/draft.sql\n');
+  writeFileSync(join(project, 'worker.js'), `export default { async fetch(request, env) {
+    const db = env.VIBE_D1;
+    if (new URL(request.url).pathname === '/api/check') {
+      const session = db.withSession('first-primary');
+      const errors = {};
+      await db.prepare('CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY)').run();
+      try { await db.prepare('CREATE TABLE other(id)').run(); } catch (error) { errors.create = error.message; }
+      try { await db.prepare("INSERT INTO _vibe_migrations(n, name, chain) VALUES (3, 'z', 'z')").run(); }
+      catch (error) { errors.reserved = error.message; }
+      try { await session.batch([session.prepare('DELETE FROM items'), session.prepare('ALTER TABLE items ADD rating')]); }
+      catch (error) { errors.batch = error.message; }
+      try { await session.prepare('DROP TABLE missing').run(); } catch (error) { errors.missing = error.message; }
+      return Response.json(errors);
+    }
+    return Response.json(await db.prepare('SELECT count(*) AS n FROM items').first('n'));
+  } };`);
+  const start = (...args) => startDevServer(t, root, runtimeDir, project, { VIBE_DEV_PLAN: 'pro' }, args);
+  const count = async server => (await fetch(server.base + '/api/read')).json();
+  const server = await start();
+  if (!server) return;
+  assert.match(server.output(), /Watching worker and migrations\/ for changes — Ctrl-C to stop\./);
+  assert.match(server.output(), /Ran migrations\/0001_x\.sql/);
+  assert.equal(await count(server), 1);
+  assert.equal((await fetch(server.base + '/migrations/0001_x.sql')).status, 404);
+
+  const second = join(dir, '0002_y.sql');
+  const insert = 'INSERT INTO items VALUES (2);';
+  writeFileSync(second, insert + insert);
+  await t.waitFor(() => assert.match(server.output(), /✗ The worker will not reload until this is fixed: 0002_y\.sql in migrations\/ failed: UNIQUE constraint failed: items\.id\. Nothing in this file was applied\. Fix the file and save it\./), { timeout: 10000 });
+  assert.equal(await count(server), 1);
+  writeFileSync(second, insert);
+  await t.waitFor(() => assert.match(server.output(), /Ran migrations\/0002_y\.sql[\s\S]*↻ reloaded/), { timeout: 10000 });
+  assert.equal(server.output().match(/Ran migrations\/0001_x\.sql/g).length, 1);
+  const ownsSchema = "This vibe's tables are changed only by its migration files. Add a new file to migrations/ and build again.";
+  assert.deepEqual(await (await fetch(server.base + '/api/check')).json(), {
+    create: ownsSchema, batch: ownsSchema, missing: ownsSchema,
+    reserved: 'The table name _vibe_migrations is reserved for the platform. SELECT can read it, except in a migration file; no other statement may name it.',
+  });
+  assert.equal(await count(server), 2);
+  await server.stop();
+
+  writeFileSync(join(dir, '0001_x.sql'), first + '\n');
+  const changed = await start();
+  assert.equal(await count(changed), 2);
+  assert.match(changed.output(), /✗ The worker will not reload until this is fixed: 0001_x\.sql in migrations\/ has already run on the local database and has changed since\..* Or clear all local data \(SQL, key-value and files\) and start over: vibe dev --reset/);
+  await changed.stop();
+  const reset = await start('--reset');
+  assert.match(reset.output(), /Ran migrations\/0001_x\.sql\nRan migrations\/0002_y\.sql/);
+  assert.equal(await count(reset), 2);
+  rmSync(second);
+  await t.waitFor(() => assert.match(reset.output(), /✗ The worker will not reload until this is fixed: 0002_y\.sql in migrations\/ has already run on the local database and is missing\..*vibe dev --reset/), { timeout: 10000 });
+  rmSync(dir, { recursive: true });
+  await t.waitFor(() => assert.match(reset.output(), /0001_x\.sql in migrations\/ has already run on the local database and is missing/), { timeout: 10000 });
+  mkdirSync(dir);
+  writeFileSync(join(dir, '0003_z.sql'), insert);
+  await t.waitFor(() => assert.match(reset.output(), /The worker will not reload until this is fixed: .* File 1 \(0003_z\.sql in migrations\/\) must look like 0001_name\.sql .* If another tool uses migrations\/, list it in \.vibeignore\./), { timeout: 10000 });
+  await reset.stop();
+  rmSync(join(dir, '0003_z.sql'));
+
+  writeFileSync(join(project, 'seed.sql'), 'INSERT INTO items VALUES (3);');
+  const seed = (...args) => spawnSync(process.execPath, [realpathSync(join(runtimeDir, 'dev-server.mjs')), ...args, 'seed', 'seed.sql'], {
+    cwd: project, encoding: 'utf8', timeout: 10000, env: { ...process.env, VIBE_DEV_PLAN: 'pro' },
+  });
+  const blocked = seed();
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /0001_x\.sql in migrations\/ has already run on the local database and is missing/);
+  writeFileSync(join(dir, '0001_x.sql'), first);
+  const seeded = seed('--reset');
+  assert.equal(seeded.status, 0, seeded.stderr);
+  assert.match(seeded.stdout, /Ran migrations\/0001_x\.sql\nSeeded local SQL database/);
+  mkdirSync(join(dir, 'sub'));
+  writeFileSync(join(dir, 'sub/0002_y\x07.sql'), insert);
+  assert.match(seed().stderr, /Put migration files directly in migrations\/, .* not in a folder inside it: migrations\/sub\/0002_y\?\.sql\. If another tool uses migrations\/, list it in \.vibeignore\./);
 });
 
 test('props local storage round-trips R2, metadata, allocation, D1 batches and sessions, and persists across restarts', async (t) => {
@@ -2413,16 +2591,19 @@ test('props local storage round-trips R2, metadata, allocation, D1 batches and s
   const server = await startDevServer(t, root, runtimeDir, project, { VIBE_DEV_PLAN: 'pro' }, ['--generation', 'props']);
   if (!server) return;
   const data = await (await fetch(server.base + '/api/exercise')).json();
-  assert.deepEqual(data, { metadata: { value: { answer: 42 }, metadata: { tag: 'local' }, cacheStatus: null },
+  assert.deepEqual(data, { metadata: { value: { answer: 42 }, metadata: { tag: 'local' }, version: '2', cacheStatus: null },
     many: [['item', { answer: 42 }], ['missing', null]], manyError: 'One key-value read takes at most 100 keys, so nothing was read', alias: true, file: 'file bytes', contentType: 'text/plain', custom: { tag: 'local' }, keys: ['folder/item'],
     ids: { startId: 100, count: 2 }, row: { bytes: [0, 255] }, count: 2, bookmarkType: 'string',
     batchError: 'batch() takes 1 to 100 statements made with prepare()', tailError: 'One SQL statement per prepare(); use batch() to run several',
     signingError: DEV_PLATFORM_REFUSAL.error, traversalError: 'Invalid key format' });
   await server.stop();
+  mkdirSync(join(project, 'migrations'));
+  writeFileSync(join(project, 'migrations/0001_x.sql'), 'CREATE TABLE other(id);');
   const restarted = await startDevServer(t, root, runtimeDir, project, { VIBE_DEV_PLAN: 'pro' }, ['--generation', 'props']);
   assert.deepEqual(await (await fetch(restarted.base + '/api/read')).json(), {
     kv: { answer: 42 }, file: 'file bytes', count: 2, ids: { startId: 102, count: 1 },
   });
+  assert.match(restarted.output(), /✗ The worker will not reload until this is fixed: This database already has tables or views that no migration file made\..* start over: vibe dev --reset/);
   // The file is served under /files only; Miniflare's own public R2 route is not on the dev origin.
   assert.equal(await (await fetch(restarted.base + '/files/folder/item')).text(), 'file bytes');
   for (const key of ['vibes-preview/1/folder/item', 'vibes/1/folder/item']) {
@@ -2430,6 +2611,37 @@ test('props local storage round-trips R2, metadata, allocation, D1 batches and s
     assert.deepEqual([response.status, await response.text()], [404, 'Not found'], key);
   }
   await restarted.stop();
+});
+
+test('vibe dev lets one of several simultaneous conditional saves through and gives the others KV_CONFLICT', async (t) => {
+  if (!existsSync(resolve(RUNTIME_DIR, '../../../src/package.json'))) { t.skip('native runtime dependency lives in the platform repo'); return; }
+  const { root, runtimeDir, project, modules } = setupDevRuntime();
+  useRealMiniflare(modules);
+  writeFileSync(join(project, 'worker.js'), `export default { async fetch(request, env) {
+    const { op, value, version } = await request.json();
+    if (op === 'read') return Response.json(await env.VIBE_STORAGE.getWithMetadata('stock'));
+    try { await env.VIBE_STORAGE.put('stock', value, { ifVersion: op === 'undefined' ? undefined : version }); return Response.json('saved'); }
+    catch (error) { return Response.json({ name: error.name, code: error.code, message: error.message }); }
+  } };`);
+  const server = await startDevServer(t, root, runtimeDir, project, {}, ['--generation', 'props']);
+  if (!server) return;
+  const call = async body => (await fetch(server.base + '/api/stock', { method: 'POST', body: JSON.stringify(body) })).json();
+  assert.equal((await call({ op: 'read' })).version, null);
+  let version = null;
+  for (const message of [/^This key already exists/, /^This key changed or was deleted/]) {
+    const results = await Promise.all(['a', 'b', 'c', 'd'].map(value => call({ op: 'save', value, version })));
+    assert.equal(results.filter(result => result === 'saved').length, 1);
+    for (const result of results.filter(result => result !== 'saved')) {
+      assert.deepEqual([result.name, result.code], ['KvConflictError', 'KV_CONFLICT']);
+      assert.match(result.message, message);
+    }
+    const read = await call({ op: 'read' });
+    assert.equal(read.value, ['a', 'b', 'c', 'd'][results.indexOf('saved')]);
+    version = read.version;
+  }
+  assert.match((await call({ op: 'undefined', value: 'x' })).message, /^ifVersion must be the version getWithMetadata returned/);
+  assert.equal((await call({ op: 'read' })).version, version);
+  await server.stop();
 });
 
 test('props on Free reads, lists and deletes files and refuses file writes with the plan error', async (t) => {
@@ -2456,12 +2668,15 @@ test('props gives the Free SQL refusal response without provider terms', async (
   for (const generation of ['props']) {
     const { root, runtimeDir, project, modules } = setupDevRuntime();
     useRealMiniflare(modules);
+    mkdirSync(join(project, 'migrations'));
+    writeFileSync(join(project, 'migrations/0001_x.sql'), 'CREATE TABLE items(id);');
     writeFileSync(join(project, 'worker.js'), `export default { async fetch(request, env) {
       await env.VIBE_D1.prepare('SELECT 1').all(); return new Response('ran');
     } };`);
     const server = await startDevServer(t, root, runtimeDir, project, { VIBE_DEV_PLAN: 'free' }, ['--generation', generation]);
     if (!server) return;
     outcomes.push(await outcome(await fetch(server.base + '/api/sql')));
+    assert.match(server.output(), /✗ The worker will not reload until this is fixed: SQL files in migrations\/ need Pro .* restart vibe dev\. To stay on Free, remove migrations\/ or list it in \.vibeignore\./);
     await server.stop();
   }
   assert.equal(outcomes[0].status, 403);

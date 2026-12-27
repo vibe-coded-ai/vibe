@@ -1,6 +1,6 @@
 ---
 name: vibe-coded-ai
-version: 0.13.0
+version: 0.14.0
 description: Build, host, and connect vibes on vibe-coded.ai from your coding agent — data stores your AI reads and writes through MCP tools, or static and Vue web apps. Covers the whole lifecycle — scaffold, run locally, preview, publish, connect an AI client — plus settings, access, and secrets.
 allowed-tools:
   - Bash
@@ -20,233 +20,172 @@ arguments:
     required: false
 ---
 
-# vibe-coded.ai — build, host, and connect vibes
+# vibe-coded.ai
 
-You are helping someone build a **vibe**: an app hosted at
-`{userSlug}--{vibeSlug}.vibe-coded.app` with its own storage and, usually, MCP tools
-their AI can call. The CLI follows the API's `hostname` and `previewHostname`; older APIs without those fields fall back to `.app`. Old `{user}--{vibe}.vibe-coded.ai` addresses no longer serve vibes; use the `.app` address.
+A **vibe** is an app at `https://{userSlug}--{vibeSlug}.vibe-coded.app` with its own
+storage and, usually, MCP tools the user's AI can call.
 
-**CLI:** run `vibe <action>` with Bash when `vibe` is on PATH (the installer puts
-it there); otherwise run this skill's `bin/vibe`. If a command says you're not signed in, run
-`login`. CLI errors are plain sentences: read them and do what they say. When a
-change is web-only, the CLI prints a link; give it to the user.
+Run `vibe <action>` with Bash, or this skill's `bin/vibe` when `vibe` is not on PATH.
+`vibe help <command>` explains a command. Errors are plain sentences: do what they say.
+When the CLI prints a web link (visibility, access, delete), give it to the user.
 
 ## 1. Pick the path
 
 Ask (with `AskUserQuestion`) only if the request doesn't make it obvious:
 
-| If the user wants… | Path | Start with |
-|---|---|---|
-| Something their AI can **remember, look up, or update** (a tracker, log, journal, notes) | **A. Your AI's data** (default) | `vibe init --template tools <slug>` (key-value, every plan) or `--template tools-sql` (SQL, needs Pro); rename the note record and its fields to fit |
-| A **page or site** with no data | **B. Site** | `vibe init --template site <slug>` |
-| A **web app with a build step** (Vue) | **B. Web app** | `vibe init --template vue <slug>` |
-| To **host a project that already exists** | **C. Existing app** | `vibe init <slug>` in the project folder |
+| The user wants | Start with |
+|---|---|
+| Something their AI can **remember, look up or update** (the default) | `vibe init --template tools <slug>` (key-value, every plan) or `--template tools-sql` (SQL, Pro) |
+| A **page or site** with no data | `vibe init --template site <slug>` |
+| A **Vue web app** | `vibe init --template vue <slug>` ([vue-template.md](references/vue-template.md)) |
+| To **host an existing project** | `vibe init <slug>` in its folder (section 3) |
 
-`vibe templates` lists every template from the platform; `vibe init --template <name>`
-downloads its files. These commands need a network connection. Prefer a template
-over hand-written files.
-`vibe status --plan` shows the plan (SQL, file storage and secrets need Pro).
-Publishing needs a verified email. Open the link in your verification email,
-or resend it from https://vibe-coded.ai/account (Resend verification email).
+SQL, file storage and secrets need Pro or Pro+; `vibe status --plan` shows the plan and
+what is left of it.
 
-## 2. Path A — your AI's data
+## 2. Build, check, publish, connect
 
-1. **Scaffold:** `vibe init --template tools <slug>` in an empty folder. New vibes
-   are private: only the owner and people they invite can use them.
-2. **Model the data, then the tools** (see *Designing tools*).
-3. **Run locally:** `vibe dev`, then exercise every tool with curl
-   (`POST /api/<tool>` or `/mcp`). Fix before deploying.
-4. **Preview:** `vibe preview`. Check the reported tool count.
-5. **Publish:** `vibe publish`.
-6. **Prove it works — required.** `vibe call` calls a tool as the owner, on the
-   preview build by default; add `--production` for the published build. Create
-   a uniquely named record, read it back, then delete it by its `id`:
+0. **Sign in first**, unless `vibe status --plan` already answers: `init`, `preview` and
+   `dev` with a worker refuse without it. Run `vibe login --start` and give the user the link and code it
+   prints. They type the code in the browser and approve; then run `vibe login --finish`.
+1. **Scaffold** in an empty folder; rename the template's note record and fields to fit.
+2. **Run locally:** `vibe dev`, then call every tool with curl (`POST /api/<tool>`). It has no
+   access checks and no signed file links: check those on preview. A Vue page needs `npx vite`
+   beside it ([how](references/vue-template.md#page-and-worker-together)). With no worker, open
+   `index.html` or use the project's own dev server.
+3. **Preview:** `vibe preview` uploads, builds and deploys. Check the reported tool count, and
+   pages with `vibe fetch /`. Batch your edits: every build uses monthly calls.
+4. **Prove it works (required).** Fetch each page and route. With tools, `vibe call` calls
+   one as the owner, on preview unless you add `--production`. If they write, create a record,
+   find its id in the list, and delete it (here the template's tools; use your own names):
    ```bash
-   TEST=$(vibe call add_x '{"name":"vibe verification test"}')
-   ID=$(printf '%s' "$TEST" | jq -r '.data.id')
-   vibe call list_x
-   vibe call delete_x "{\"id\":\"$ID\"}"
+   RECORD=$(vibe call add_note '{"text":"vibe verification test"}' | jq -c '{id: .data.id}')
+   echo "$RECORD"; vibe call list_notes
+   vibe call delete_note "$RECORD"
    ```
-7. **Connect the user's AI.**
-   - **Claude Code:** run `vibe connect` yourself. It adds the vibe as an MCP
-     server and prints `Check: ✔ Connected`. The tools load in the next session.
-   - **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector →
-     `https://{userSlug}--{vibeSlug}.vibe-coded.app/mcp`. The user signs in in their
-     browser, so hand this step over.
-   - **Other MCP clients:** the same URL, with OAuth sign-in.
-
-   Give the user a first prompt that uses the vibe's tools ("log a 5-mile run, then
-   show this week's total"). You're done when `vibe call` works and the user's AI is
-   connected or has the connector steps.
+5. **Publish only when the user asks:** `vibe publish`. The account needs a verified email. It copies no data: preview and
+   production are separate, and preview starts empty. Emails and webhooks sent from preview
+   are real: send only when `env.VIBE_ENV === 'production'`.
+6. **Connect the user's AI** to the published vibe, if it has tools. Claude Code: run `vibe connect` yourself
+   and relay what it prints. claude.ai or Claude Desktop: the user adds
+   `https://{userSlug}--{vibeSlug}.vibe-coded.app/mcp` under Settings → Connectors → Add
+   custom connector and signs in. Other MCP clients take the same URL. Suggest a first
+   prompt that uses the tools.
 
 ### Designing tools
 
-- **Record first.** Write down the fields before any code.
-- **One tool per thing the user will say:** `add_x`, `list_x` (with the filters
-  they'll use), `get_x`, `update_x`, and a narrow `delete_x(id)` so verification can
-  clean up. Skip tools nobody will ask for.
-- **Descriptions are for the AI.** `@description` and `@param` are what it reads;
-  say what the tool does and give example values. Optional params: `@param {number} [limit]`
-  (square brackets); `{?number}` means nullable, not optional. `{boolean}`, `{string[]}`
-  and `{object}` work too (the build warning for objects is advisory).
-- **Return what the next step needs:** writes return the saved record with its
-  `id`; lists return newest first; errors are `{ success: false, error }` with a
-  sentence the AI can act on.
-- **Dates:** the worker runs in UTC. For records that belong to a day, take a
-  `date` parameter (`YYYY-MM-DD`, the user's local date) and fall back to UTC today.
-- **Don't build auth into tools.** The platform decides who can read and who can
-  write (see *Who can use a vibe*). For machine endpoints, Authorization and Cookie
-  never reach the worker; use `X-Webhook-Token` (see `references/platform-patterns.md`).
+- **Record first:** settle the fields before any code.
+- **One tool per thing the user will say:** `add_x`, `list_x` with the filters they'll use,
+  `update_x`, `delete_x(id)`.
+- **`@description` and `@param` are what the AI reads:** say what the tool does and give
+  example values. `[limit]` marks an optional parameter; `{?number}` means nullable, not optional.
+- **Return what the next step needs:** writes return the saved record with its `id`, lists
+  return newest first, errors are a sentence the AI can act on.
+- **Rules that must hold** (no double booking, stock never below zero): two people can save at
+  once, so checking and then saving is not enough. Use the
+  [safe order](references/platform-patterns.md#rules-that-must-hold-when-two-people-save-at-once).
+- **Dates:** the worker runs in UTC. For records that belong to a day, take a `date`
+  parameter (`YYYY-MM-DD`, the user's local date) and show it as saved: `new Date('2027-01-01')`
+  can display as the day before.
+- **Don't build auth into tools.** The platform decides who can read and write (section 5).
+  For webhooks and cron, Authorization and Cookie never reach the worker; use
+  `X-Webhook-Token` ([references/platform-patterns.md](references/platform-patterns.md#endpoints-for-machines-webhooks-cron)).
 
-## 3. Path B — a site or a web app
+## 3. Bring an existing app
 
-- **Site:** `vibe init --template site <slug>`, edit `index.html`, `vibe preview`,
-  check it with `vibe fetch /`, then `vibe publish`. For `/api`
-  endpoints, add a root `worker.js` from `references/worker-template.md`.
-- **Web app (Vue/Vite):** `vibe init --template vue <slug>`, edit the starter
-  (see `references/vue-template.md`), and add a root `worker.ts` from
-  `references/worker-template.md` if it needs a backend. `vibe dev` runs the worker
-  only; use `npx vite` for the UI or check it on preview.
+1. Find the frontend, the backend entry, its imports, its storage and its secrets.
+2. `vibe init <slug>` without a template changes none of your files but `.gitignore`.
+3. Move the backend into one root `worker.js` or `worker.ts`
+   ([worker-template.md](references/worker-template.md)); its routes and methods can stay.
+   There is no filesystem, no long-running process and no Express: rewrite handlers against
+   `Request` and `Response`.
+4. Files or a local database become `env.VIBE_STORAGE`, `env.VIBE_D1` or `env.VIBE_R2`;
+   `.env` values become `vibe secrets`.
+5. Static files stay as they are; a build step must write `dist/`. SQL that
+   makes or changes tables goes in `migrations/`, where it also runs on production; seed data does not.
+6. Take out of the folder anything not meant to be public (section 4), then follow section 2.
 
-## 4. Path C — bring an existing app
+## 4. What gets uploaded and served
 
-1. **Survey first:** find the frontend, the backend entry, its storage and secrets,
-   and read the backend's imports.
-2. **Register in place:** `vibe init <slug>` (no template) leaves your files alone.
-3. **Backend → one root worker:** `./worker.js` or `./worker.ts` exporting
-   `{ async fetch(request, env) }` (`references/worker-template.md`). Requests
-   that don't match a static file go to the worker with their method (except the
-   paths of its source files and root project files such as `package.json` or
-   `README.md`), so keep the app's existing routes and methods. npm packages that
-   run in a worker are fine. Node-only code is not: `fs`, `child_process`, `node:module`, native
-   addons, Express and other servers. Rewrite handlers against `Request`/`Response`.
-   There is no filesystem and no long-running process.
-4. **Swap the storage:** files or a local database become `env.VIBE_STORAGE`,
-   `env.VIBE_D1` or `env.VIBE_R2`; `.env` values become `vibe secrets` (locally,
-   `.dev.vars`), read inside the handler with `await env.VIBE_SECRETS.get('NAME')`.
-5. **Frontend:** static files move as they are; a Vite app builds to `dist/`.
-6. **Keep only what you mean to publish** in the folder (next section).
-7. Add `@mcp-expose` tools if useful, then `vibe dev`, `vibe preview`, `vibe call`,
-   `vibe publish`.
+If the build writes `dist/`, only `dist/` is served. Otherwise **anyone who can open the vibe can
+read the uploaded files**. Not served: the worker's own source, `.sql` files and, in the root folder,
+`package.json`, common lockfiles, `vibe.json`, `template.json`, `tsconfig*.json`, `vite.config.*`,
+`wrangler` TOML or JSON and folders named `test`, `tests`, `__tests__`, `tmp` or `temp`. Treat any
+other file as public, `config.json` included; `vibe preview` lists the first 20 and counts the rest.
 
-## 5. What gets uploaded and served
+Never uploaded: `node_modules`, `.git`, the root `dist`, `.env*`, `.dev.vars` and folders such as
+`.claude` and `.vscode`. `.vibeignore` (gitignore patterns) leaves out more; without one, root
+`*.md`, README, REPORT, NOTES, CHANGELOG and LICENSE files are left out.
 
-`vibe preview` uploads the project folder, minus dependencies, build output, git,
-local secret files (`.env*`, `.dev.vars`) and agent/editor folders. If the project
-has a build step (a `build` script in `package.json`) and it writes `dist/`, only
-`dist/` is served. Otherwise, uploaded files are readable at their paths by anyone
-who can open the vibe; `vibe preview` lists them after a build that serves them.
-`.vibeignore` lists gitignore-style patterns relative to the project root to exclude
-files from preview uploads, local serving and watching, with `!` to re-include.
-Without this file, root README/REPORT/NOTES files and `*.md` are ignored by default.
-Uploads accept web asset types only (html, css, js/ts, json, images, fonts, md/txt/pdf
-and the usual project files); anything else is rejected. Store other files in
-`env.VIBE_R2` (Pro); they are served at `/files/<key>`, so that path is reserved.
+Source takes web file types and `migrations/NNNN_name.sql`. Anything else goes in `env.VIBE_R2`,
+served at `/files/<key>`.
 
-Preview has its own data, separate from production, and starts empty. Publishing
-doesn't copy data across. Outbound calls (email, webhooks) are real in preview too.
+## 5. Who can use a vibe
 
-## 6. Who can use a vibe
+New vibes are private: only the owner and people they invite. The CLI asks for a change to
+either setting and prints a link; nothing changes until the owner approves it in their browser:
 
-Two settings, both changed on the web (the CLI prints the link):
+- **Visibility:** `private`, `unlisted` or `public`.
+- **Interaction**, on a public or unlisted vibe:
+  - `invite_only`: only the owner and invited people.
+  - `public_read`: anyone can read; only the owner and invited writers change data.
+  - `authenticated`: anyone can open its pages; any signed-in account can read through `/api`
+    and MCP; only the owner and invited writers change data.
+  - `public`: any visitor can read, and can write through every route of the worker. An invited
+    viewer still only reads.
 
-- **Visibility** — `private`, `unlisted` or `public`: who can see it.
-- **Interaction** — who can use it. A private vibe is always owner-and-invited
-  only; on a public or unlisted vibe:
-  - `invite_only`: only the owner and people they grant.
-  - `public_read`: anyone can read; only the owner and invited writers can change
-    data. Use this (with `public` visibility) for a public read-only server.
-  - `authenticated`: any signed-in account can read through `/api` and MCP;
-    changing data there needs the owner or an invited writer.
-  - `public`: any visitor can read, and write through `/api`.
+Uninvited callers are always read-only over MCP. A read-only caller can't write storage or
+read secrets, **but outbound fetches still run**, so send email and webhooks only when
+`ctx.props.mode === 'write'`.
+Invited people are a `viewer` (reads), `writer` or `admin` (both read and write). For a vibe
+someone shared with you, run `vibe connect <owner>/<slug>`.
 
-  Uninvited callers are always read-only over MCP; MCP writes need an owner,
-  writer or admin.
+- `vibe settings`: view settings. `--title T` changes the title; `--visibility V` and
+  `--interaction I` ask for a change, in a command without `--title`.
+- `vibe access list|grant|update|revoke|revoke-all|status`: list collaborators, or ask to
+  change them (the owner approves in the browser).
 
-Read-only callers can't write storage or read secrets (`VIBE_SECRETS.get` throws), but outbound fetches still
-run, so guard email and webhooks yourself. Roles for invited people: `viewer`
-(read), `writer` (read and write), `admin`; only the owner manages access and
-settings. To use a vibe someone shared with you, run `vibe connect <owner>/<slug>`.
+## 6. Writing worker code
 
-## 7. Commands
-
-| Command | What it does |
-|---|---|
-| `login` | Sign in (browser flow, below) |
-| `logout` | Remove local credentials |
-| `init [--template T] <slug>` | Create a vibe and write `.vibe-coded.json`. `--adopt` links this folder to a vibe you already own and works with `--template` |
-| `templates` | List templates |
-| `list` | List your vibes; marks the current folder's vibe |
-| `source [path]` | List deployed source paths, sizes and etags, or read a file's exact bytes |
-| `dev [--port N] [--reset]` | Run locally on `127.0.0.1:8787` with local key-value, SQL and file storage; `dev seed file.sql` loads local SQL |
-| `preview` | Upload, build, and deploy to the preview URL |
-| `publish` | Promote the preview to production |
-| `call <tool> ['{json}'] [--production]` | Call as the owner on preview by default (`@file.json` or `-` reads arguments from a file or stdin) |
-| `sql "<statement>" [--params json] [--production] [--write]` | Query the vibe's own SQL database as the owner; read-only unless `--write` (INSERT, UPDATE, DELETE, REPLACE); no schema changes |
-| `fetch <path> [--production] [--headers\|-i]` | Fetch a page or file from the preview build as the owner (`--production` for production); 2xx and 3xx succeed; redirects print Location without following it; `--headers` (`-i`) includes the status line and file-serving headers |
-| `connect [<owner>/<slug>] [--revoke]` | Connect Claude Code to a vibe (yours or one shared with you) |
-| `status [--plan]` | Live builds, tool counts, and plan (`--plan` also shows this month's usage against the plan's budget); upgrades are at vibe-coded.ai/billing |
-| `logs [build-id]` | Build logs; `logs --live [--production]` shows what the running vibe prints, as each call ends (Pro) |
-| `urls` | Preview, production and MCP URLs |
-| `settings [--title T]` | View settings, change the title; visibility and interaction are web-only |
-| `access list` | List collaborators; grants and revokes are web-only |
-| `secrets list\|create\|update\|delete NAME` | Write-only secrets (Pro), read in the worker with `await env.VIBE_SECRETS.get('NAME')` |
-| `files upload\|download\|ls\|rm\|url` | Stored files (upload: Pro) |
-| `delete` | Prints the web link to delete the vibe |
-
-**Login:** run `vibe login --start`; it prints a link and a code. Give both to the
-user, ask them to type the terminal code in the browser and click Approve, then
-run `vibe login --finish`. It works
-for Google and GitHub accounts too. A person at a terminal can just run
-`vibe login`.
-
-**Secrets** use a hidden single-line prompt at a terminal. For multi-line values,
-redirect a file (`vibe secrets create NAME < file` or `vibe secrets update NAME < file`)
-or pipe the value: stdin is read through EOF and one final newline is removed.
-Never ask the user to paste a secret into chat. Each value may be at most 5 KB (5,120 UTF-8
-bytes); oversized creates and updates return HTTP 400. Shorten the value before
-retrying.
-
-**`vibe dev` vs production:** locally there are no access checks, signed file URLs
-don't work, and `/mcp` supports only `initialize`,
-`tools/list` and `tools/call`.
-Check those on preview. Local secrets go in `.dev.vars`, read through `env.VIBE_SECRETS` as hosted.
-`vibe dev` applies the plan's per-request storage ceiling and outbound allowance and keeps
-state in `.vibe-coded/dev` (`--reset` clears it). Local behaviour is a
-convenience, not authority: verify access, entitlement and error shape on hosted preview.
-
-## 8. Writing worker code
-
-Details and examples (including running SQL against a live vibe):
-`references/platform-patterns.md`, `references/worker-template.md`.
+Read [references/worker-template.md](references/worker-template.md) before writing a worker,
+and the section of [references/platform-patterns.md](references/platform-patterns.md) for each
+binding you use, **above all before changing an SQL table**.
 
 | Binding | Storage | Plan |
 |---|---|---|
 | `env.VIBE_STORAGE` | Key-value: `.get` `.put` `.delete` `.list({prefix})` | every plan |
 | `env.VIBE_D1` | SQL: `.prepare(sql).bind(...).run()` / `.all()` | Pro or Pro+ |
-| `env.VIBE_R2` | Files: `.put` `.get` `.delete` `.list`; served at `/files/<key>`; `createUploadUrl(key, {contentLength, contentType})` for browser uploads | Pro or Pro+ |
+| `env.VIBE_R2` | Files: `.put` `.get` `.delete` `.list` | Pro or Pro+ |
+| `env.VIBE_SECRETS` | `await env.VIBE_SECRETS.get('NAME')`, inside the handler | Pro or Pro+ |
+| `env.VIBE_CALLER` | `await env.VIBE_CALLER.get()`: [who is calling](references/platform-patterns.md#who-is-calling) | every plan |
 
-- **`@mcp-expose`** on an `async function` makes it an MCP tool, served at
-  `POST /api/<tool_name>`. Function names are snake_case; `env` is the last
-  parameter. `@mcp-title` and `@mcp-hints` (e.g. `read-only`) label it for MCP clients:
-  [references/platform-patterns.md](references/platform-patterns.md).
-- Worker responses are `{ success: true, data }` or `{ success: false, error }`.
-- The frontend calls the worker with relative `/api/` paths, never absolute URLs.
-- Create SQL tables in code (`CREATE TABLE IF NOT EXISTS`); preview starts empty.
-  Any Pro vibe can switch to SQL: use `env.VIBE_D1` and rebuild.
-- Key-value storage is strongly consistent: `get()` and `list()` see every earlier write.
-  `get([k1, k2, ...])` reads up to 100 keys as one operation and returns a `Map`.
-- Key-value, file and SQL calls share a budget of 500 storage operations per request on
-  Free, 10,000 on paid plans (a read or SQL statement counts 1; a write, list or delete
-  counts 10); SQL rows read and written also count toward monthly calls. Paginate large jobs
-  across requests. A handler must send its first byte within 30 seconds or the
-  platform answers 504.
-- Files and images go in file storage, not base64 in key-value.
-- Vue: use `createWebHashHistory()`, and keep `vite` in `devDependencies`.
-- Use one root worker: `worker.ts` or `worker.js`, not both, and not `src/worker.*`.
+- **Count storage calls.** They are
+  [limited per request](references/platform-patterns.md#limits-and-what-uses-monthly-calls) and
+  use monthly calls. Read many keys with one `get([k1, k2, ...])`, never one `get` per key, and
+  split large jobs across requests.
+- A handler must send its first byte within 30 seconds or the platform answers 504. A write it
+  started may still finish, so check before retrying.
+- Put files and images in file storage, not base64 in key-value.
+- The page calls the worker at relative `/api/` paths. Put stored text in it with
+  `textContent` or a Vue binding, never `innerHTML` or `v-html`.
 
-## 9. Trust
+## 7. Secrets
 
-The CLI token in `~/.vibe-coded/credentials.json` can build and publish but can't
-read secrets, change access or visibility, or delete vibes. Treat it like an SSH
-key. Install the skill only from `curl -fsSL https://vibe-coded.ai/install.sh | sh`.
+`vibe secrets create NAME` prompts without echo; pipe or redirect a multi-line value
+(`< file`). At most 5 KB each; preview and production share them. Locally they go in `.dev.vars`,
+one line each. Never ask for a secret in chat,
+and never put one in source, a response or a log.
+The CLI token in `~/.vibe-coded/credentials.json` can build and publish but can't read secrets,
+approve a change to access or visibility, or delete vibes.
+
+## 8. Look at a running vibe
+
+- `vibe logs [build-id]`: build logs. `vibe logs --live [--production]`: what the vibe prints (Pro).
+- `vibe fetch <path> [--headers]`: a page or file as the owner.
+- `vibe sql "<statement>"`: query its database; `--write` for INSERT, UPDATE, DELETE or REPLACE.
+- `vibe kv ls [<prefix>]`, `vibe kv get <key>`, `vibe files ls|upload|download|rm|url`: stored data.
+- `vibe source [path]`: the latest uploaded source, which production may not have yet. `vibe init --adopt <slug>`: link this folder to a
+  vibe you own.
+
+`call`, `fetch`, `sql`, `kv` and `logs --live` use preview unless you add `--production`;
+`files` uses production unless you add `--preview`.

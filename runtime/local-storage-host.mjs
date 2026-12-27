@@ -1,7 +1,9 @@
 import { withLocalOutbound } from './local-outbound.mjs';
-import { VibeStorage, secretSource, VibeStorageDO, VibeKvDO, AccountBudgetDO, chargeStorage, getPlan, getPlanLimit,
+import { VibeStorage, callerId, callerSource, secretSource, VibeStorageDO, VibeKvDO, AccountBudgetDO, chargeStorage, getPlan, getPlanLimit,
   planHasFeature, jsonResponse, D1_STORAGE_FULL,
   classifyD1, assertD1SingleStatement, d1DdlNoop, D1_ENTITLEMENT_REQUIRED, WRITE_ACCESS_DENIED,
+  MIGRATIONS_TABLE, namesMigrationsTable, D1_MIGRATIONS_RESERVED, D1_MIGRATIONS_OWN_SCHEMA,
+  d1Tokens, keywordAt, skipEmptyStatements, planChangesSchema,
   sqlErrorMessageForAuthor } from './dev-storage.js';
 // The adapter's own error class, so a direct STORAGE call gets the same structured refusal as the facade.
 import { D1EntitlementError } from './client-adapter.js';
@@ -34,6 +36,20 @@ async function initializeRegistry(env, config) {
   registryReady = true;
 }
 
+/** Where migration files own the schema, a worker's CREATE, ALTER or DROP runs only when its plan changes nothing, as hosted. */
+async function checkFilesOwnSchema(db, values, skip) {
+  const ddl = values.filter(({ sql }, i) => !skip[i] && ['CREATE', 'ALTER', 'DROP'].includes(keywordAt(d1Tokens(skipEmptyStatements(sql)), 0)));
+  if (!ddl.length) return;
+  const record = await db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${MIGRATIONS_TABLE}' COLLATE NOCASE`).first();
+  if (!record) return;
+  // The runtime caches prepared statements by their text, and a cached EXPLAIN keeps the plan of an older schema.
+  const fresh = crypto.randomUUID();
+  for (const { sql, params } of ddl) {
+    const plan = await db.prepare(`EXPLAIN /* ${fresh} */${skipEmptyStatements(sql)}`).bind(...params).all().catch(() => null);
+    if (!plan || planChangesSchema(plan.results)) throw new Error(D1_MIGRATIONS_OWN_SCHEMA);
+  }
+}
+
 // Local D1 applies the broker's statement rules to a native binding. There is no
 // retained Free database locally, so the broker's kept rules never apply here.
 function localD1(env, ctx, props) {
@@ -58,11 +74,9 @@ function localD1(env, ctx, props) {
     });
     return { ...value, params };
   }
-  async function prepare(target, value) {
-    requireDatabase();
-    const flags = classifyD1(value.sql);
+  async function skipStatement(target, flags) {
     if (props.mode !== 'write') {
-      if (flags.ddl) return null;
+      if (flags.ddl) return true;
       if (!flags.read) throw new Error(WRITE_ACCESS_DENIED);
     }
     if (flags.growth) {
@@ -71,11 +85,23 @@ function localD1(env, ctx, props) {
       if (!Number.isSafeInteger(size) || size < 0) throw new Error(D1_STORAGE_FULL);
       if (size >= getPlanLimit(props.plan, 'maxD1StoragePerVibeMB') * 1024 * 1024) {
         // Idempotent bootstrap remains a no-op at the byte cap.
-        if (flags.ddl) return null;
+        if (flags.ddl) return true;
         throw new Error(D1_STORAGE_FULL);
       }
     }
-    return target.prepare(value.sql).bind(...value.params);
+    return false;
+  }
+  async function prepareAll(target, values) {
+    requireDatabase();
+    const flags = values.map(({ sql }) => {
+      const f = classifyD1(sql);
+      if (!f.read && namesMigrationsTable(sql)) throw new Error(D1_MIGRATIONS_RESERVED);
+      return f;
+    });
+    const skip = [];
+    for (const f of flags) skip.push(await skipStatement(target, f));
+    if (props.mode === 'write') await checkFilesOwnSchema(env.VIBE_D1, values, skip);
+    return values.map(({ sql, params }, i) => skip[i] ? null : target.prepare(sql).bind(...params));
   }
   function book(result) {
     const rows = result?.meta?.rows_written;
@@ -86,7 +112,7 @@ function localD1(env, ctx, props) {
     return {
       async execute(input) {
         const value = descriptor(input);
-        const statement = await prepare(target, value);
+        const [statement] = await prepareAll(target, [value]);
         if (!statement) return d1DdlNoop();
         let result;
         try { result = await statement[value.method ?? 'all'](); }
@@ -101,8 +127,7 @@ function localD1(env, ctx, props) {
           return descriptor(value);
         });
         // Validate the complete batch before native execution, including in sessions.
-        const statements = [];
-        for (const value of values) statements.push(await prepare(target, value));
+        const statements = await prepareAll(target, values);
         const native = statements.filter(Boolean);
         let results;
         try { results = native.length ? await target.batch(native) : []; }
@@ -133,6 +158,12 @@ class LocalVibeStorage extends VibeStorage {
   async [secretSource](_props, name) {
     const secrets = this.env.LOCAL_SECRETS ?? {};
     return Object.hasOwn(secrets, name) ? secrets[name] : null;
+  }
+  // No account is read here: the caller is a made-up owner, or whoever `vibe dev --as` names, who holds no role.
+  async [callerSource]({ vibeId }) {
+    const { as } = this.env.LOCAL_CONFIG;
+    if (as === 'anonymous') return null;
+    return { id: await callerId(vibeId, as ? `as:${as}` : 'owner'), role: as ? null : 'owner' };
   }
 }
 

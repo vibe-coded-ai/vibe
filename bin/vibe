@@ -41,6 +41,9 @@ CLEAN_JQ='def control_code: . < 32 or (. >= 127 and . < 160);
 def clean: tostring | explode | map(if . != 9 and . != 10 and control_code then 63 else . end) | implode;
 def clean_line: tostring | explode | map(if control_code then 63 else . end) | implode;'
 
+# jq: a number with commas between its thousands.
+COMMAS_JQ='def commas: tostring | split(".") | .[0] |= (split("") | reverse | join("") | gsub("(?<n>[0-9]{3})(?=[0-9])"; "\(.n),") | split("") | reverse | join("")) | join(".");'
+
 # Copies stdin to stdout through clean.
 _clean() {
   jq -Rsj "$CLEAN_JQ"' clean'
@@ -215,8 +218,10 @@ _tmpfile() {
 }
 
 _api() {
-  local method="$1" path="$2" result http_status body headers retry_after curl_status=0
+  local method="$1" path="$2" result body headers retry_after curl_status=0
   shift 2
+  # curl repeats a request after some 5xx answers when ~/.curlrc sets retry.
+  [ "${_API_OUTCOME_UNKNOWN:-0}" = 1 ] && set -- "$@" --retry 0
   headers=$(_tmpfile) || return 1
   # Pass Authorization header via curl --config stdin so the Bearer token
   # never appears in argv and is not visible to other users via `ps`.
@@ -327,8 +332,7 @@ _entitlement_hint() {
 # Monthly calls when the ledger is available, plus the build cost when known.
 _print_budget_line() {
   local fields used limit reset_day reset_month
-  fields=$(echo "$1" | jq -r '
-    def commas: tostring | split("") | reverse | join("") | gsub("(?<n>[0-9]{3})(?=[0-9])"; "\(.n),") | split("") | reverse | join("");
+  fields=$(echo "$1" | jq -r "$COMMAS_JQ"'
     if (.monthlyCallsUsed | type) == "number" and (.monthlyCalls | type) == "number"
          and (.budget.resetsAt | type) == "string"
       then "\(.monthlyCallsUsed | commas) \(.monthlyCalls | commas) \(.budget.resetsAt[0:19] | strptime("%Y-%m-%dT%H:%M:%S") | strftime("%d %b"))"
@@ -337,8 +341,7 @@ _print_budget_line() {
     read -r used limit reset_day reset_month <<<"$fields"
     printf 'Monthly calls: %s of %s (resets %d %s)\n' "$used" "$limit" "$((10#$reset_day))" "$reset_month"
   fi
-  echo "$1" | jq -r '
-    def commas: tostring | split("") | reverse | join("") | gsub("(?<n>[0-9]{3})(?=[0-9])"; "\(.n),") | split("") | reverse | join("");
+  echo "$1" | jq -r "$COMMAS_JQ"'
     if (.buildCallEquivalent | type) == "number"
       then "API calls, storage operations and builds share this monthly allowance; each preview build and each publish counts as about \(.buildCallEquivalent | commas) calls."
       else empty end' 2>/dev/null || true
@@ -347,6 +350,41 @@ _print_budget_line() {
 
 _print_budget_pause() {
   echo "$1" | jq -r "$CLEAN_JQ"' .monthlyCallsPauseMessage | select(type == "string") | clean' 2>/dev/null || true
+}
+
+_print_usage_by_vibe() {
+  printf '%s' "$1" | jq -r --arg plan "$2" "$CLEAN_JQ$COMMAS_JQ"'
+    def daily:
+      if has("dailyCalls") | not then empty
+      else .dailyCalls as $d |
+        if ($d | type) != "object" or ($d.limit | type) != "number" or $d.limit <= 0 or ($d.warnPercent | type) != "number"
+          or ($d.vibes | type) != "array" or ($d.vibes | any(type != "object" or (.slug | type) != "string" or (.used | type) != "number" or .used < 0))
+          then "Calls today: unknown."
+        else ($d.vibes | map(select(.used > 0)) | sort_by(-.used)) as $active |
+          ($d.limit | commas) as $cap |
+          if ($active | length) == 0 then "Calls today: none yet."
+          else
+            "Calls today (resets 00:00 UTC; one vibe may use \($cap) a day on \($plan)):",
+            ($active[:10][] |
+              "- \(.slug | clean_line): \(.used | commas) of \($cap) (\(.used * 100 / $d.limit | floor)%)."
+              + (if .used >= $d.limit then " Limit reached: requests to its worker, MCP tools and stored files, and vibe sql and vibe kv, are refused until 00:00 UTC. Static files still load; builds, publishing and uploads do not count toward this limit."
+                 elif .used * 100 >= $d.limit * $d.warnPercent then " Warning: at \($cap), its worker, MCP tools and stored files are refused until 00:00 UTC."
+                 else "" end)),
+            (if ($active | length) > 10 then "and \(($active | length) - 10) more with calls today." else empty end),
+            "Counts include calls reserved ahead (batches of up to 100); unused ones are normally returned within seconds."
+          end
+        end
+      end;
+    def builds_and_storage:
+      (.deletedVibePreviewBuilds // 0) as $deleted |
+      .perVibe | select(type == "array" and (length > 0 or $deleted > 0)) |
+      "Builds and storage by vibe (SQL and file storage are measured hourly)",
+      (.[:10][] |
+        (if .kvStorageMB == null then "unknown" else "\(.kvStorageMB) MB" end) as $kv |
+        "- \(.slug): \(.previewBuilds) preview build(s) and \(.publishes) publish(es) in the last 24 hours; storage: key-value \($kv), SQL \(.sqlStorageMB) MB, files \(.fileStorageMB) MB." | clean_line),
+      (if length > 10 then "and \(length - 10) more." else empty end),
+      (if $deleted > 0 then "- deleted vibes: \($deleted) preview build(s) in the last 24 hours." else empty end);
+    daily, builds_and_storage' 2>/dev/null || true
 }
 
 # Plan lookup: prints the raw GET /api/v1/vibes result once it carries a plan.
@@ -639,7 +677,8 @@ _has_build_step() {
 
 # The preflight and _print_served_files share the source paths the build
 # can serve. Exclude root project files (src/utils/static-artifact-paths.ts)
-# and skipped directories and lockfiles at any depth (upload-artifacts.ts).
+# and skipped directories and lockfiles at any depth (upload-artifacts.ts),
+# and SQL migration files, which are never served.
 _served_files() {
   jq -c '
     def excluded_dir: test("(^|/)(node_modules|\\.git|\\.cache|\\.npm|\\.bun)/");
@@ -651,7 +690,7 @@ _served_files() {
         or (ascii_downcase as $l | ["agents.md","claude.md","gemini.md","model.md","observations.md","spec.md","todo.md","notes.md","readme.md"] | index($l))
         or (ascii_downcase | endswith("-model.md"))
       );
-    map(select((excluded_dir or lockfile or root_excluded) | not))'
+    map(select((excluded_dir or lockfile or root_excluded or (startswith("migrations/") and (ascii_downcase | endswith(".sql")))) | not))'
 }
 
 # After a preview build, list the uploaded files it serves at their paths.
@@ -691,6 +730,19 @@ _is_web_only_error() {
   local error
   error=$(echo "$1" | jq -r 'select((.success // false) != true) | .error // empty' 2>/dev/null) || return 1
   [[ "$error" == *"interactive web login"* || "$error" == *"cannot be performed with an API token"* ]]
+}
+
+# For a request that is not safe to repeat, with _API_OUTCOME_UNKNOWN=1: when
+# $1 is a gateway page or no JSON at all in place of the platform's answer,
+# reports that without retry advice and returns 0, since the request may have
+# been carried out. $2 names the request.
+_answer_lost() {
+  local why="the platform's answer was not JSON."
+  if printf '%s' "$1" | jq -e . >/dev/null 2>&1; then
+    why=$(printf '%s' "$1" | jq -r "$CLEAN_JQ"' .error? // "" | strings | sub(" Retry in a minute\\.$"; "") | clean_line')
+    [[ "$why" == "The platform answered HTTP 5"* ]] || return 1
+  fi
+  echo "$2 failed: $why" >&2
 }
 
 # Check API response success, exit with error message on failure
@@ -776,6 +828,20 @@ _resolve_skill_dir() {
   done
   dir="$(cd -P "$(dirname "$src")" && pwd)"
   dirname "$dir"
+}
+
+# A released skill ships its runtime bundles built, and no RELEASES.md. A
+# checkout of the platform repository (the skill folder holds RELEASES.md)
+# builds them from its sources before each use; the build rewrites only a
+# bundle that changed. Sets DEV_RUNTIME_CHECKOUT to 1 for a checkout.
+_sync_dev_runtime() {
+  local skill_dir="$1"
+  DEV_RUNTIME_CHECKOUT=0
+  if [ -f "$skill_dir/RELEASES.md" ] && [ -f "$skill_dir/../../scripts/build/sync-dev-runtime.mjs" ]; then
+    node "$skill_dir/../../scripts/build/sync-dev-runtime.mjs" \
+      || { echo "Error: could not build the local runtime from the platform sources; run bun install --frozen-lockfile in src first." >&2; return 1; }
+    DEV_RUNTIME_CHECKOUT=1
+  fi
 }
 
 _template_api() {
@@ -1127,8 +1193,72 @@ cmd_list() {
     .vibes[] | "\($owner)/\(.slug)  \(.title)  \(.visibility)/\(.interactionPolicy)  \(storage_in_use)  \(if .status == "suspended" then "suspended" elif .productionBuildId != null then "published" elif .previewBuildId != null then "preview-only" else "not built" end)\(if .slug == $current then "  * current" else "" end)" | clean_line'
 }
 
+# Write the migration files a database has run into migrations/, byte for byte.
+# Nothing is written when a name is not a migration file's, a file here differs or
+# another file here has the number.
+_restore_migrations() {
+  local env="$1" result names name other differ="" wrote=0 total=0 left
+  _load_creds
+  _load_manifest
+  echo "→ $USER_SLUG/$VIBE_SLUG (files the $env database has run)" >&2
+  result=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/source?migrations=$env") || exit 1
+  _check_success "$result" "Migration files read"
+  names=$(printf '%s' "$result" | jq -r 'if (.notStored | type) != "array" then error("bad") else .files end
+    | if type == "array" and all(.[]; (.sql | type) == "string" and (.name | type) == "string" and (.name | test("\\A[0-9]{4}_[a-z0-9_]{1,91}\\.sql\\z")))
+      and (map(.name) | length == (unique | length)) then .[].name else error("bad") end' 2>/dev/null) || {
+    echo "Error: the server's answer is not a list of migration files. Nothing was written. Update the CLI, then run this again." >&2
+    exit 1
+  }
+  if [ -L migrations ] || { [ -e migrations ] && [ ! -d migrations ]; }; then
+    echo "Error: migrations here is not a folder. Move it away, then run this again. Nothing was written." >&2
+    exit 1
+  fi
+  for name in $names; do
+    total=$((total + 1))
+    if [ -L "migrations/$name" ] || { [ -e "migrations/$name" ] && ! _migration_text "$result" "$name" | cmp -s - "migrations/$name"; }; then
+      differ="$differ migrations/$name"
+    fi
+    for other in "migrations/${name%%_*}"_*.sql; do
+      [ "$other" = "migrations/$name" ] || [ ! -e "$other" ] || differ="$differ $other"
+    done
+  done
+  if [ -n "$differ" ]; then
+    differ=$(printf '%s' "$differ" | jq -Rrs "$CLEAN_JQ"' clean_line')
+    echo "Error: different from what the $env database ran:$differ. Nothing was written. Move your version out of migrations/, run this again, and put your change in a new file with the next number." >&2
+    exit 1
+  fi
+  for name in $names; do
+    [ ! -e "migrations/$name" ] || continue
+    if ! mkdir -p migrations || ! _write_private "migrations/$name" _migration_text "$result" "$name"; then
+      echo "Error: could not write migrations/$name. Check the folder and free space, then run this again." >&2
+      exit 1
+    fi
+    echo "Wrote migrations/$name"
+    wrote=$((wrote + 1))
+  done
+  [ "$total" -eq 0 ] || echo "$wrote written, $((total - wrote)) already here. Do not edit them: with any change the build is refused."
+  left=$(printf '%s' "$result" | jq -r "$CLEAN_JQ"' .notStored | map(tostring) | join(", ") | clean_line')
+  case "$left" in
+    "")
+      if [ "$total" -eq 0 ]; then echo "Nothing to restore: the $env database has run no files from migrations/."
+      else echo "Next: vibe preview"
+      fi ;;
+    *)
+      echo "Not complete: the $env database has also run $left, and its live build has no copy.$([ "$env" = preview ] || printf " %s" "The preview may have one: run vibe source --migrations.") Builds are refused until those are back too." >&2
+      exit 1 ;;
+  esac
+}
+
+_migration_text() {
+  printf '%s' "$1" | jq -j --arg name "$2" '.files[] | select(.name == $name) | .sql'
+}
+
 cmd_source() {
-  [ $# -le 1 ] || { echo "Usage: vibe source [path]" >&2; exit 1; }
+  case "$*" in
+    --migrations) _restore_migrations preview; return ;;
+    "--migrations --production"|"--production --migrations") _restore_migrations production; return ;;
+  esac
+  [ $# -le 1 ] || { echo "Usage: vibe source [path] | vibe source --migrations [--production]" >&2; exit 1; }
   _load_creds
   _load_manifest
   local endpoint="/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/source" result cursor="" encoded
@@ -1289,7 +1419,8 @@ _sha256() {
 }
 
 # Keep path and content type pairs in find order. The caller owns count,
-# ignored_count and ignored_names for preview's progress report.
+# ignored_count, ignored_names, stray_count and stray_sql for preview's progress report.
+# A .sql file outside migrations/ is never uploaded, so publish skips it too.
 _collect_local_files() {
   local work="$1" FILE REL CT
   _vibeignore_load
@@ -1298,6 +1429,11 @@ _collect_local_files() {
     if _vibeignore_is_ignored "$REL"; then
       ignored_count=$((ignored_count + 1))
       if [ "$ignored_count" -le 5 ]; then ignored_names+="${ignored_names:+, }$REL"; fi
+      continue
+    fi
+    if [[ "$REL" == *.[sS][qQ][lL] && "$REL" != migrations/* ]]; then
+      stray_count=$((stray_count + 1))
+      if [ "$stray_count" -le 5 ]; then stray_sql+="${stray_sql:+, }$REL"; fi
       continue
     fi
     case "$REL" in
@@ -1358,7 +1494,7 @@ _hashes_json() {
 # disk now: what publish compares with the digests the last preview recorded.
 _local_file_hashes() (
   set -e
-  local work count=0 ignored_count=0 ignored_names="" rel ct key digest
+  local work count=0 ignored_count=0 ignored_names="" stray_count=0 stray_sql="" rel ct key digest
   work=$(mktemp -d "${TMPDIR:-/tmp}/vibe-hashes.XXXXXX" 2>/dev/null) || { _tmpfile_error; return 1; }
   trap "rm -rf $(printf '%q' "$work")" EXIT
   _collect_local_files "$work"
@@ -1405,7 +1541,7 @@ _vibeignore_is_ignored() {
   local path="$1" ignored=1 i=0
   # Mandatory local-only exclusions cannot be re-included.
   [[ "$path" =~ ^(dist|\.vibe-coded)/ || "$path" =~ (^|/)(node_modules|\.git)/ ]] && return 0
-  [[ "$path" =~ (^|/)(\.git|\.vibeignore|\.vibe-coded\.json(\.[^/]*)?|\.DS_Store|\.gitignore|\.env[^/]*|\.dev\.vars|[^/]*\.(map|sql)|\.aider[^/]*)(/|$) ]] && return 0
+  [[ "$path" =~ (^|/)(\.git|\.vibeignore|\.vibe-coded\.json(\.[^/]*)?|\.DS_Store|\.gitignore|\.env[^/]*|\.dev\.vars|[^/]*\.map|\.aider[^/]*)(/|$) ]] && return 0
   [[ "$path" =~ (^|/)(\.claude|\.cursor|\.codex|\.agents|\.gemini|\.windsurf|\.continue|\.aider|\.vscode|\.idea|\.zed)(/|$) ]] && return 0
   shopt -s nocasematch
   if [[ "$path" =~ ^(AGENTS|CLAUDE|GEMINI|MODEL|[^/]*-MODEL|OBSERVATIONS|SPEC|TODO|NOTES|README)\.md$ ]]; then
@@ -1522,6 +1658,38 @@ _preview_build_stored() {
   UPLOAD=$(printf '%s' "$result" | jq -c '{success: true, buildNotified: true, buildSkipped: (.status == "skipped")}')
 }
 
+# Refuses the push over the names, number or total size of the files in
+# migrations/. The platform checks their SQL. Args: the work folder.
+_check_preview_sql() {
+  local work="$1" rel ct nested="" skill_dir
+  while IFS= read -r -d '' rel && IFS= read -r -d '' ct; do
+    [[ "$rel" == migrations/*.[sS][qQ][lL] ]] || continue
+    if [[ "$rel" == migrations/*/* ]]; then nested+="${nested:+, }$rel"; fi
+    printf '%s\0' "${rel#migrations/}" || return 1
+  done < "$work/files" > "$work/migrations" || return 1
+  if [ -n "$nested" ]; then
+    nested=$(printf '%s' "$nested" | jq -Rrs "$CLEAN_JQ"' clean_line')
+    echo "Error: Put migration files directly in migrations/, named like migrations/0001_create_items.sql, not in a folder inside it: $nested. Nothing was uploaded." >&2
+    return 1
+  fi
+  # Without Node the platform still checks the migration list at build time.
+  if [ ! -s "$work/migrations" ] || ! command -v node >/dev/null 2>&1; then return 0; fi
+  skill_dir=$(_resolve_skill_dir) || return 1
+  _sync_dev_runtime "$skill_dir" || return 1
+  node --input-type=module - "$skill_dir/runtime/d1-migrations.js" "$work/migrations" <<'NODE'
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+try {
+  const { checkMigrationList } = await import(pathToFileURL(process.argv[2]));
+  const names = readFileSync(process.argv[3], 'utf8').split('\0').slice(0, -1).sort();
+  checkMigrationList(names.map(name => ({ name, sql: readFileSync('migrations/' + name, 'utf8') })));
+} catch (error) {
+  console.error(`Error: ${error.message} Nothing was uploaded.`);
+  process.exitCode = 1;
+}
+NODE
+}
+
 cmd_preview() {
   local prune_mode="auto"
   while [ "$#" -gt 0 ]; do
@@ -1575,8 +1743,9 @@ cmd_preview() {
   # Large lists stay in files: jq reads them there, never from its arguments.
   local work
   work=$(mktemp -d "${TMPDIR:-/tmp}/vibe-upload.XXXXXX" 2>/dev/null) || { _tmpfile_error; exit 1; }
-  local count=0 ignored_count=0 ignored_names=""
+  local count=0 ignored_count=0 ignored_names="" stray_count=0 stray_sql=""
   _collect_local_files "$work"
+  _check_preview_sql "$work" || { rm -rf "$work"; exit 1; }
   if ! _prepare_with_node "$work" "$prune_mode"; then
     # A failed Node pass can leave partial rows in any of the work files.
     : > "$work/local"
@@ -1602,6 +1771,11 @@ cmd_preview() {
     if [ "$ignored_count" -gt 5 ]; then ignored_names+='…'; fi
     ignored_names=$(printf '%s' "$ignored_names" | jq -Rrs "$CLEAN_JQ"' clean_line')
     echo "Ignored $ignored_count file(s) (.vibeignore or defaults): $ignored_names"
+  fi
+  if [ "$stray_count" -gt 0 ]; then
+    if [ "$stray_count" -gt 5 ]; then stray_sql+='…'; fi
+    stray_sql=$(printf '%s' "$stray_sql" | jq -Rrs "$CLEAN_JQ"' clean_line')
+    echo "Left out $stray_count .sql file(s), since only those in migrations/ are uploaded and run: $stray_sql"
   fi
   _hashes_json "$work/hashes" > "$work/hashes.json"
 
@@ -1986,22 +2160,22 @@ cmd_publish() {
       case "$status" in
         succeeded) break ;;
         failed|canceled)
-          # A message that names a vibe command carries its own next step.
+          # A message that names a vibe command, or migration files that failed or were refused, carries its own next step.
           detail=$(echo "$build" | jq -r "$CLEAN_JQ"' .build.errorMessage // "no detail" | clean')
           case "$detail" in
-            *"vibe preview"*|*"vibe publish"*) echo "Publish failed: production promotion $promotion_id $status: ${detail%.}." >&2 ;;
+            *"vibe preview"*|*"vibe publish"*|*" in migrations/ failed"*|*" in migrations/ has already run"*|*" in migrations/ have already run"*|*" that no migration file made"*) echo "Publish failed: production promotion $promotion_id $status: ${detail%.}." >&2 ;;
             *) echo "Publish failed: production promotion $promotion_id $status: $detail. Run vibe publish again." >&2 ;;
           esac
           exit 1
           ;;
       esac
     done
-    RESULT='{"success":true}'
+    RESULT=$(printf '%s' "$build" | jq -c '{success: true, buildId: .build.previewBuildId, promotionBuildId: .build.id}')
   fi
 
   _check_success "$RESULT" "Publish"
-  # The preview build production serves (get_vibe's productionBuildId) and
-  # the promotion record that put it there.
+  # The preview build this publish put in production and the promotion record
+  # that put it there.
   local promoted served current=""
   promoted=$(printf '%s' "$RESULT" | jq -r '.promotionBuildId // empty | numbers' 2>/dev/null) || promoted=""
   [ -n "$promoted" ] || promoted="${promotion_id:-}"
@@ -2041,13 +2215,14 @@ cmd_publish() {
   else
     echo "Warning: got HTTP $HTTP — may not be live yet"
   fi
-  [ -n "$served" ] || served=$(printf '%s' "$current" | jq -r '(.vibe.productionBuildId // .productionBuildId) // empty | numbers' 2>/dev/null) || served=""
+  # A later publish may already have moved production on, so these say what
+  # this publish did, not what production serves now.
   if [ -n "$promoted" ] && [ -n "$served" ]; then
-    echo "Production serves preview build $served (promotion $promoted)."
+    echo "Promotion $promoted put preview build $served in production."
   elif [ -n "$promoted" ]; then
     echo "Promotion $promoted finished."
   elif [ -n "$served" ]; then
-    echo "Production serves preview build $served."
+    echo "Preview build $served was put in production."
   fi
   echo "Preview data does not carry to production; production keeps its own data."
   # The root check above reads the vibe only on 200 or 401.
@@ -2082,13 +2257,13 @@ cmd_status() {
   # --plan flag: print user's plan and exit (no manifest needed)
   # First line is the plan's display name; then the upgrade path.
   if [ "${1:-}" = "--plan" ]; then
-    local lookup plan
+    local lookup plan plan_name
     lookup=$(_plan_lookup "?budget=1&usage=1") || return 1
     plan=$(echo "$lookup" | jq -r '.plan')
     case "$plan" in
-      pro)  echo "Plan: Pro+"; echo "Pro+ is the highest plan. Billing: $WEB_BASE/billing" ;;
-      byov) echo "Plan: Pro"; echo "Upgrade: Pro+ at $WEB_BASE/billing" ;;
-      *)    echo "Plan: Free"; echo "Upgrade: Pro or Pro+ at $WEB_BASE/billing" ;;
+      pro)  plan_name="Pro+"; echo "Plan: $plan_name"; echo "Pro+ is the highest plan. Billing: $WEB_BASE/billing" ;;
+      byov) plan_name="Pro"; echo "Plan: $plan_name"; echo "Upgrade: Pro+ at $WEB_BASE/billing" ;;
+      *)    plan_name="Free"; echo "Plan: $plan_name"; echo "Upgrade: Pro or Pro+ at $WEB_BASE/billing" ;;
     esac
     _print_budget_line "$lookup"
     # Each line only when the platform reports its numbers.
@@ -2099,6 +2274,7 @@ cmd_status() {
       if ([$b.hour.used, $b.hour.limit, $b.day.used, $b.day.limit] | all(type == "number")) then "Preview builds: \($b.hour.used) of \($b.hour.limit) in the last hour, \($b.day.used) of \($b.day.limit) in the last day" else empty end,
       (.sourceUploads // {}) as $u |
       if ([$u.used, $u.limit] | all(type == "number")) and ($u.resetsAt | type) == "string" then "Source uploads: \($u.used) of \($u.limit) this hour (resets \($u.resetsAt[11:16]) UTC)" else empty end' 2>/dev/null || true
+    _print_usage_by_vibe "$lookup" "$plan_name"
     echo "Plans and limits: $WEB_BASE/pricing"
     return
   fi
@@ -2124,14 +2300,28 @@ cmd_status() {
   local build_count built_ok has_preview has_prod
   build_count=$(echo "$BUILDS" | jq '.builds | length')
   built_ok=$(echo "$BUILDS" | jq -r '[.builds[]? | select(.status == "succeeded")] | length > 0 | if . then "1" else "0" end')
-  has_preview=$(echo "$INFO" | jq -r '.vibe.previewBuildId // .previewBuildId // empty')
-  has_prod=$(echo "$INFO" | jq -r '.vibe.productionBuildId // .productionBuildId // empty')
+  has_preview=$(echo "$INFO" | jq -r "$CLEAN_JQ"' .vibe.previewBuildId // .previewBuildId // empty | clean_line')
+  has_prod=$(echo "$INFO" | jq -r "$CLEAN_JQ"' .vibe.productionBuildId // .productionBuildId // empty | clean_line')
   _print_tool_count "$INFO" "$built_ok" status
   echo ""
 
   echo "Live deployments:"
   if [ -n "$has_preview" ]; then echo "  Preview:    build $has_preview"; else echo "  Preview:    none"; fi
   if [ -n "$has_prod" ]; then echo "  Production: $(_production_build_label "$has_prod" "$BUILDS")"; else echo "  Production: none"; fi
+  printf '%s' "$INFO" | jq -r "$CLEAN_JQ"'
+    (.vibe // .).sourceComparison // empty
+    | (
+        if .state == "same" then
+          "  Preview and production were built from the same source."
+        elif .state == "different" then
+          "  Preview build \(.preview.buildId) and production build \(.production.buildId) have different source hashes (\(.preview.sourceHash[:12]) and \(.production.sourceHash[:12]))."
+        elif .state == "unknown" then
+          "  Preview and production source could not be compared: a build did not record the source it read."
+        else empty end,
+        if .current and .current != "" and .current != "empty" and .preview.sourceHash and .preview.sourceHash != "" and .current != .preview.sourceHash then
+          "  Your latest upload (hash \(.current[:12])) is not built into the preview yet; vibe preview builds this folder."
+        else empty end
+      ) | clean_line'
   if [ -n "$has_preview" ]; then _print_sql_setting_up "$INFO" preview; fi
   if [ -n "$has_prod" ]; then _print_sql_setting_up "$INFO" production; fi
   echo ""
@@ -2139,7 +2329,14 @@ cmd_status() {
   # Recent builds
   echo "Recent builds:"
   if [ "$build_count" -gt 0 ] 2>/dev/null; then
-    echo "$BUILDS" | jq -r "$CLEAN_JQ"' .builds[] | "  \(.id) \(.status) \(.environment) \(.createdAt)" | clean_line'
+    echo "$BUILDS" | jq -r "$CLEAN_JQ"'
+      def deployment:
+        if .environment != "production" or .status != "succeeded" then ""
+        elif .previewBuildId == null then " (preview build not recorded)"
+        elif .artifactsKept == true then " (deployed preview build \(.previewBuildId); manifest stored)"
+        elif .artifactsKept == false then " (deployed preview build \(.previewBuildId); manifest no longer stored)"
+        else " (deployed preview build \(.previewBuildId))" end;
+      .builds[] | "  \(.id) \(.status) \(.environment) \(.createdAt)\(deployment)" | clean_line'
   elif [ -n "$has_preview" ] || [ -n "$has_prod" ]; then
     echo "  (none in recent history)"
   else
@@ -2152,33 +2349,30 @@ cmd_status() {
 
 # Publish promotes a preview build: the production pointer holds the preview
 # build's id while the publish has its own production build row.
-# Name both so the label agrees with the recent-builds list. The production row
-# is the newest succeeded production build with the preview build's sourceHash;
-# when it can't be paired, say plainly that production serves a preview build.
+# Only the recorded preview id pairs a promotion with the live build.
 _production_build_label() {
-  local ptr="$1" builds="$2" src prod row src_env
+  local ptr="$1" builds="$2" row src_env promotion
   if ! [[ "$ptr" =~ ^[0-9]+$ ]] || \
      echo "$builds" | jq -e --argjson id "$ptr" '.builds[]? | select(.id == $id and .environment == "production")' >/dev/null 2>&1; then
     echo "build $ptr"
     return
   fi
-  src=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$ptr" 2>/dev/null) || src=""
-  src_env=$(printf '%s' "$src" | jq -r '.build.environment // empty' 2>/dev/null) || src_env=""
-  if [ "$src_env" != "preview" ]; then
-    echo "build $ptr"
-    return
+  promotion='[.builds[]? | select(.environment == "production" and .status == "succeeded" and .previewBuildId == $id and (.id | type) == "number")]
+    | max_by(.id) | .id // empty'
+  row=$(printf '%s' "$builds" | jq -r --argjson id "$ptr" "$promotion") || row=""
+  if [ -z "$row" ]; then
+    row=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds?environment=production&limit=5" 2>/dev/null \
+      | jq -r --argjson id "$ptr" "$promotion" 2>/dev/null) || row=""
   fi
-  prod=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds?environment=production&limit=5" 2>/dev/null) || prod=""
-  row=$(jq -rn --argjson s "$src" --argjson p "${prod:-null}" '
-    $s.build.sourceHash as $h
-    | if $h == null then empty else
-        [($p.builds // [])[] | select(.environment == "production" and .status == "succeeded" and .sourceHash == $h)]
-        | max_by(.id) // empty | .id
-      end' 2>/dev/null) || row=""
   if [ -n "$row" ]; then
     echo "build $row (promoted from preview build $ptr)"
-  else
+    return
+  fi
+  src_env=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$ptr" 2>/dev/null | jq -r '.build.environment // empty' 2>/dev/null) || src_env=""
+  if [ "$src_env" = "preview" ]; then
     echo "preview build $ptr"
+  else
+    echo "build $ptr"
   fi
 }
 
@@ -2322,13 +2516,49 @@ cmd_call() {
   echo "$payload" | jq -r "$CLEAN_JQ"' .result.content[]? | select(.type == "text") | .text | clean'
 }
 
+# Empty the preview database, so the next preview build runs every file in
+# migrations/ again. The route takes no field, so it cannot name production.
+_reset_preview() {
+  local result status=0
+  if [ "$1" != true ]; then
+    echo "Stopped: this deletes every row and table in the preview database, for good. Production is not touched." >&2
+    echo "Re-run with 'vibe sql --reset-preview --force' to confirm. The next preview build then runs every file in migrations/ again, from 0001." >&2
+    exit 1
+  fi
+  _load_creds
+  _load_manifest
+  echo "→ $USER_SLUG/$VIBE_SLUG (preview database, emptying)" >&2
+  local lost="If the request reached the platform, the preview database may be empty. Look at its tables and rows first (vibe sql), and reset again only if the old ones are still there."
+  result=$(_API_OUTCOME_UNKNOWN=1 _api POST "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/sql/reset-preview" -d '{}') || status=$?
+  if [ "$status" -ne 0 ]; then
+    [ "$status" -eq 3 ] && echo "$lost" >&2
+    exit 1
+  fi
+  if _answer_lost "$result" "Reset"; then
+    echo "$lost" >&2
+    exit 1
+  fi
+  _check_success "$result" "Reset"
+  echo "$result" | jq -r "$CLEAN_JQ"' .message | clean_line'
+}
+
 # Run one SQL statement on the vibe's own preview or production database, as
 # the owner. Read-only unless --write; the platform refuses schema changes.
 cmd_sql() {
-  local stmt="" params="" env="preview" write=false usage="Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write]"
+  local stmt="" params="" env="preview" write=false usage="Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write] | vibe sql --reset-preview [--force]"
+  # On its own, so no other flag or statement reads as part of it.
+  if [ "${1:-}" = --reset-preview ]; then
+    case "$#:${2:-}" in
+      1:) _reset_preview false ;;
+      2:--force) _reset_preview true ;;
+      *) echo "Error: --reset-preview takes only --force. It empties the preview database, never the production one. $usage" >&2; exit 1 ;;
+    esac
+    return
+  fi
   while [ $# -gt 0 ]; do
     case "$1" in
       --preview) env="preview"; shift ;;
+      --reset-preview|--force) echo "Error: --reset-preview goes first, with only --force after it. $usage" >&2; exit 1 ;;
       --production) env="production"; shift ;;
       --write) write=true; shift ;;
       --params)
@@ -2374,19 +2604,80 @@ cmd_sql() {
   rm -f "$body_file"
   _remove_on_exit ""
   # A gateway page in place of the platform's answer leaves a write's outcome unknown too.
-  if [ "$write" = true ] && [[ "$(printf '%s' "$result" | jq -r '.error // empty' 2>/dev/null)" == "The platform answered HTTP 5"* ]]; then
-    echo "SQL failed: $(printf '%s' "$result" | jq -r "$CLEAN_JQ"' .error | sub(" Retry in a minute\\.$"; "") | clean_line')" >&2
+  if [ "$write" = true ] && _answer_lost "$result" "SQL"; then
     echo "$lost" >&2
     exit 1
   fi
   _check_success "$result" "SQL"
   echo "$result" | jq -c 'if (.columns // []) | length > 0 then .columns, .rows[]? else empty end' | _clean_on_terminal
-  echo "$result" | jq -r "$CLEAN_JQ"'
-    def commas: tostring | split("") | reverse | join("") | gsub("(?<n>[0-9]{3})(?=[0-9])"; "\(.n),") | split("") | reverse | join("");
+  echo "$result" | jq -r "$CLEAN_JQ$COMMAS_JQ"'
     (if .write then "\(.changes | commas) row(s) changed." else "\(.rowCount | commas) row(s)." end)
     + (if .truncated then " \(.rowCount | commas) row(s) returned; the first \(.rows | length | commas) are shown (at most 1,000 rows and 1 MB). Narrow the query with WHERE or LIMIT." else "" end)
     + (if .columnsIncomplete then " Some returned column names are missing or merged (two share a name, a name is a number, or no row came back): give each a distinct name with AS." else "" end)
     | clean_line' >&2
+}
+
+# Read the vibe's preview or production key-value data, as the owner: ls prints
+# one page of key names, get writes one value's exact bytes to a pipe or file.
+cmd_kv() {
+  local sub="${1:-}" env="preview" cursor="" arg="" given=0 result
+  local usage="Usage: vibe kv ls [<prefix>] [--cursor <cursor>] [--production] | vibe kv get <key> [--production]"
+  case "$sub" in ls|get) shift ;; *) echo "$usage" >&2; exit 1 ;; esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --preview) env="preview"; shift; continue ;;
+      --production) env="production"; shift; continue ;;
+      --cursor)
+        [ "$sub" = ls ] && [ $# -ge 2 ] || { echo "$usage" >&2; exit 1; }
+        cursor="$2"; shift 2; continue ;;
+      --)
+        shift
+        [ $# -eq 1 ] || { echo "$usage" >&2; exit 1; } ;;
+      -*) echo "Unknown flag: $1 (a key that starts with - goes last, after --). $usage" >&2; exit 1 ;;
+    esac
+    [ "$given" -eq 0 ] || { echo "$usage" >&2; exit 1; }
+    arg="$1"; given=1; shift
+  done
+  if [ "$sub" = get ] && [ -z "$arg" ]; then
+    echo "$usage" >&2
+    exit 1
+  fi
+  _load_creds
+  _load_manifest
+  echo "→ $USER_SLUG/$VIBE_SLUG ($env key-value data, read-only)" >&2
+  result=$(_api POST "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/kv" --data-binary "$(jq -cn --arg sub "$sub" --arg arg "$arg" --arg cursor "$cursor" --arg env "$env" \
+    '{production: ($env == "production")} + if $sub == "get" then {keys: [$arg]} else {prefix: $arg, cursor: $cursor} end')") || exit 1
+  _check_success "$result" "Key-value read"
+
+  if [ "$sub" = ls ]; then
+    printf '%s' "$result" | jq -r '.keys[] | (.name | tojson)
+      + (if has("metadata") then "  \(.metadata | tojson)" else "" end)
+      + (if .expiration then "  expires \(.expiration | strftime("%Y-%m-%d %H:%M UTC"))" else "" end)' | _clean_on_terminal
+    printf '%s' "$result" | jq -r '.keys | length | "\(.) key\(if . == 1 then "" else "s" end)."' >&2
+    cursor=$(printf '%s' "$result" | jq -r "$CLEAN_JQ"' .cursor // "" | clean_line')
+    [ -z "$cursor" ] || printf 'There may be more: vibe kv ls --cursor %q%s -- %q\n' "$cursor" "$([ "$env" = preview ] || echo " --production")" "$arg" >&2
+    return
+  fi
+
+  local size encoding truncated out
+  read -r encoding size truncated <<<"$(printf '%s' "$result" | jq -r '.entries[0] | "\(.encoding) \(.size) \(.truncated)"')"
+  if [ "$encoding" = null ]; then
+    echo "Error: no such key in the $env data: $(jq -rn --arg key "$arg" "$CLEAN_JQ"' $key | clean_line')" >&2
+    exit 1
+  fi
+  # On a terminal text goes through clean and a binary value is not printed;
+  # a value sent to a pipe or a file keeps its bytes.
+  if [ "$encoding" = utf-8 ]; then
+    printf '%s' "$result" | jq -j '.entries[0].value' | _clean_on_terminal
+  elif [ ! -t 1 ]; then
+    printf '%s' "$result" | jq -j '.entries[0].value' | base64 --decode
+  elif [ "$truncated" = false ]; then
+    echo "(binary value, $size bytes; redirect the output to a file to save it)" >&2
+  fi
+  if [ "$truncated" = true ]; then
+    echo "Error: this value is cut. It is $size bytes in full, and vibe kv get shows at most 1 MB of a value as JSON or base64." >&2
+    exit 1
+  fi
 }
 
 # Fetch a deployed path as the owner. Private vibe hosts accept the same
@@ -2984,7 +3275,7 @@ cmd_logs() {
       machine_build=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$machine_id") || exit 1
       if printf '%s' "$machine_build" | jq -e --argjson id "$machine_id" '.success == true and .build.id == $id' >/dev/null; then
         build_id="$machine_id"
-        echo "showing build $build_id, the last preview build started from this machine (a publish promotes it; promotions have no lines of their own); vibe logs <id> for another"
+        echo "showing build $build_id, the last preview build started from this machine (a publish promotes it; a promotion has lines of its own only when the preview has migration files); vibe logs <id> for another"
       elif ! printf '%s' "$machine_build" | jq -e '(._originalError // .error) == "Build not found"' >/dev/null; then
         _check_success "$machine_build" "Build lookup"
         exit 1
@@ -3017,30 +3308,34 @@ cmd_logs() {
     latest_env=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$build_id" 2>/dev/null | jq -r '.build.environment // empty' 2>/dev/null) || latest_env=""
     [ "$latest_env" = "production" ] && latest_id="$build_id"
   fi
-  # A production promotion has no lines of its own; the lines live on the
-  # preview build it promoted. The promotion row copies that build's
-  # sourceHash, which picks it out among the previews that predate it.
+  # A production promotion has lines of its own only when its preview has
+  # migration files; the build's lines live on the preview build its record
+  # names. Only a succeeded promotion is said to have promoted it.
   if [ -n "${latest_id:-}" ] && [ "$latest_env" = "production" ] && [ "$(echo "$result" | jq '.lines | length')" = "0" ]; then
-    local promo_hash
-    promo_hash=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$latest_id" 2>/dev/null | jq -r '.build.sourceHash // empty' 2>/dev/null) || promo_hash=""
-    candidate=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds?environment=preview&limit=100" \
-      | jq -r --arg h "$promo_hash" --argjson id "$latest_id" '[.builds[] | select(.status == "succeeded" and .id < $id and $h != "" and .sourceHash == $h)] | .[0].id // empty')
+    local promotion promotion_status
+    promotion=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$latest_id" 2>/dev/null) || promotion=""
+    candidate=$(printf '%s' "$promotion" | jq -r '.build.previewBuildId // empty | numbers' 2>/dev/null) || candidate=""
+    promotion_status=$(printf '%s' "$promotion" | jq -r "$CLEAN_JQ"' .build.status // "unknown" | clean_line' 2>/dev/null) || promotion_status="unknown"
     if [ -z "$candidate" ]; then
-      echo "Build $latest_id is a production promotion (no lines of its own); vibe logs <preview build id> shows the build it promoted (vibe status lists them)."
+      echo "Build $latest_id is a production promotion (no lines of its own); its record names no preview build. vibe logs <preview build id> shows a preview build's lines (vibe status lists them)."
     else
       candidate_result=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/builds/$candidate/logs")
       if echo "$candidate_result" | jq -e '.success == true and (.lines | type == "array")' >/dev/null; then
         build_id="$candidate"
         result="$candidate_result"
-        echo "Build $latest_id is the production promotion of build $candidate (no lines of its own); showing build $candidate."
+        if [ "$promotion_status" = "succeeded" ]; then
+          echo "Build $latest_id is the production promotion of build $candidate (no lines of its own); showing build $candidate."
+        else
+          echo "Build $latest_id is a production promotion of build $candidate (status: $promotion_status; no lines of its own); showing build $candidate."
+        fi
       fi
     fi
   fi
   if [ "$(echo "$result" | jq '.lines | length')" = "0" ]; then
     echo "Build $build_id has no log lines yet."
   else
-    if [ -n "${from_latest:-}" ]; then
-      echo "Latest build with logs: $build_id"
+    if [ -n "${from_latest:-}" ] && [ "$build_id" = "$latest_id" ]; then
+      echo "Latest build: $build_id"
     fi
     echo "$result" | jq -r "$CLEAN_JQ"' .lines[] | "\(.ts) [\(.step)] \(.msg)" | clean'
   fi
@@ -3064,7 +3359,7 @@ cmd_settings() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --title|--visibility|--interaction)
-        [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
+        [ -n "${2:-}" ] || { echo "Error: $1 requires a value. Nothing was changed." >&2; exit 1; }
         case "$1" in
           --title) title="$2" ;;
           --visibility) visibility="$2" ;;
@@ -3076,12 +3371,14 @@ cmd_settings() {
     esac
   done
 
-  # Visibility / interaction changes are web-only: they
-  # expose the vibe, so an API token can't perform them — the platform would
-  # 403 anyway. Hand the user a deep link instead.
+  # Visibility and interaction policy expose the vibe, so an API token can only
+  # ask for the change; the owner approves it in the browser. The title applies
+  # at once, so it goes in a command of its own.
   if [ -n "$visibility" ] || [ -n "$interaction" ]; then
-    _web_only "Changing visibility or interaction policy" "settings"
-    return 1
+    [ -z "$title" ] || { echo "Error: Nothing was changed. Run --title as its own command: it applies at once, and the other settings need approval." >&2; exit 1; }
+    _ask_sharing "$(jq -cn --arg v "$visibility" --arg i "$interaction" \
+      '{kind: "settings"} + (if $v == "" then {} else {visibility: $v} end) + (if $i == "" then {} else {interactionPolicy: $i} end)')"
+    return
   fi
 
   # Build JSON body with only provided fields (benign fields stay token-editable)
@@ -3099,9 +3396,89 @@ cmd_settings() {
   echo "Visibility, interaction policy, sharing and delete: $manage_url"
 }
 
+# How long a command waits for the owner to approve a sharing request.
+SHARING_WAIT_S=600
+
+# Asks for a sharing change (the JSON body of the request) and prints the link
+# that approves it. On a terminal it then waits for the answer and returns 0
+# only when the change was approved and accepted; otherwise it returns 0 once
+# the link is printed.
+_ask_sharing() {
+  local id outcome interval pause seen="" started=$SECONDS status=0
+  local lost="The vibe has not changed. A link may have been created; running this again creates another."
+  RESULT=$(_API_OUTCOME_UNKNOWN=1 _api POST "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/sharing-requests" --max-time 30 -d "$1") || status=$?
+  if [ "$status" -ne 0 ]; then
+    # 3 is a lost answer; after 1 nothing was asked for.
+    [ "$status" -eq 3 ] && echo "$lost" >&2
+    exit 1
+  fi
+  if _answer_lost "$RESULT" "Asking for this change"; then
+    echo "$lost" >&2
+    exit 1
+  fi
+  # Neither a refusal nor a link: the request may have been stored all the same.
+  if ! printf '%s' "$RESULT" | jq -e 'if .success == true then [.request, .approvalUrl] else [.error] end
+      | all(type == "string" and length > 0)' >/dev/null 2>&1; then
+    echo "Asking for this change failed: the platform's answer had no link." >&2
+    echo "$lost" >&2
+    exit 1
+  fi
+  _check_success "$RESULT" "Asking for this change"
+  id=$(printf '%s' "$RESULT" | jq -r "$CLEAN_JQ"' .request | clean_line')
+  echo "Nothing has changed yet on $USER_SLUG/$VIBE_SLUG. To make the change, the vibe's owner opens this link and approves it:"
+  printf '%s' "$RESULT" | jq -r "$CLEAN_JQ"' "  " + (.approvalUrl | clean_line)'
+  if [ ! -t 1 ]; then
+    echo "The link works for 1 hour. Check the result: vibe access status $id"
+    return 0
+  fi
+  interval=$(printf '%s' "$RESULT" | jq -r '.interval | numbers | floor | select(. >= 1)')
+  pause=${interval:-5}
+  outcome=$(_sharing_status_path "$id")
+  echo "Waiting up to 10 minutes for approval. The link works for 1 hour, even if you press Ctrl-C."
+  # Each pass is a pause and one read of at most 10 seconds, within the wait.
+  while [ $((SECONDS - started + pause + 10)) -le "$SHARING_WAIT_S" ]; do
+    sleep "$pause"
+    pause=${interval:-5} seen=""
+    # The status code follows the body on a line of its own; none is a lost connection.
+    RESULT=$(http_status=""; _API_NO_RETRY=1 _api GET "$outcome" --max-time 10 2>/dev/null; printf '\n%s' "$http_status")
+    case "${RESULT##*$'\n'}" in
+      200) ;;
+      401) _login_expired; return 1 ;;
+      429)
+        RESULT="${RESULT#__rate_limited }"
+        [[ "${RESULT%% *}" =~ ^[0-9]{1,5}$ ]] && pause=$((10#${RESULT%% *} > pause ? 10#${RESULT%% *} : pause))
+        continue ;;
+      4*) _check_success "${RESULT%$'\n'*}" "Reading the result"; return 1 ;;
+      *) continue ;;
+    esac
+    RESULT="${RESULT%$'\n'*}"
+    # A 200 that is not the platform's answer, such as a gateway's page, and a
+    # status this CLI does not know say nothing yet.
+    seen=$(printf '%s' "$RESULT" | jq -r 'select(.success == true) | .status // empty' 2>/dev/null) || seen=""
+    case "$seen" in
+      accepted|refused|denied|expired|unknown) _print_sharing_outcome; return ;;
+    esac
+  done
+  case "$seen" in
+    pending) echo "Not approved yet. The link works for the rest of the hour. Check the result: vibe access status $id" ;;
+    applying) echo "Approved. The change is not confirmed yet. Check the result: vibe access status $id" ;;
+    *) echo "Could not read the result. The change may already be approved. Check again: vibe access status $id" ;;
+  esac
+  return 1
+}
+
+_sharing_status_path() {
+  printf '/api/v1/sharing-requests/status?request=%s' "$(printf '%s' "$1" | jq -sRr @uri)"
+}
+
+# Prints the outcome in RESULT; returns 0 only when the change was approved and accepted.
+_print_sharing_outcome() {
+  printf '%s' "$RESULT" | jq -r "$CLEAN_JQ"' .message | clean'
+  [ "$(printf '%s' "$RESULT" | jq -r .status)" = accepted ]
+}
+
 # Web-only operation: print a dashboard deep link instead of calling the API.
-# These operations create durable state that outlives the token (access grants,
-# exposure, deletion), so they require an interactive login — the platform
+# Deletion cannot be undone, so it requires an interactive login — the platform
 # enforces this server-side (403 for Bearer); this is the friendly path.
 _web_only() {
   local operation="$1" panel="$2"
@@ -3318,7 +3695,9 @@ _login_password() {
     rm -f "$cookie_jar" "$resp"
     trap - INT TERM HUP
     echo "Login failed: $failure" >&2
-    echo "Signed up with Google or GitHub? Run 'vibe login' with no email to sign in through your browser." >&2
+    if [ "$failure" = "Invalid email or password" ]; then
+      echo "Signed up with Google or GitHub? Run 'vibe login' with no email to sign in through your browser." >&2
+    fi
     return 1
   fi
 
@@ -3549,33 +3928,60 @@ cmd_secrets() {
   esac
 }
 
+ACCESS_USAGE="Usage: vibe access list
+       vibe access grant <email> [--role viewer|writer|admin]
+       vibe access update <username|email> --role viewer|writer|admin
+       vibe access revoke <username|email>
+       vibe access revoke-all
+       vibe access status <request-id>"
+
 cmd_access() {
   _load_creds
-  _load_manifest
-
-  local sub="${1:-list}"
+  local sub="${1:-list}" person="" role=""
   shift 2>/dev/null || true
+
+  if [ "$sub" = status ]; then
+    [ $# -eq 1 ] || { echo "$ACCESS_USAGE" >&2; exit 1; }
+    RESULT=$(_api GET "$(_sharing_status_path "$1")" --max-time 30) || exit 1
+    _check_success "$RESULT" "vibe access status"
+    _print_sharing_outcome
+    return
+  fi
+  _load_manifest
 
   case "$sub" in
     list)
       RESULT=$(_api GET "/api/v1/vibes/$USER_SLUG/$VIBE_SLUG/access")
       _check_success "$RESULT" "vibe access list"
       if [ "$(echo "$RESULT" | jq -r '.access | length')" = "0" ]; then
-        echo "No collaborators yet. Grant access from $WEB_BASE/account?vibe=$VIBE_SLUG&panel=access"
+        echo "No collaborators yet. Ask to share it: vibe access grant <email>, or share it from $WEB_BASE/account?vibe=$VIBE_SLUG&panel=access"
       else
         echo "$RESULT" | jq '.access[] | {userId, role, user: .user.email}' | _clean_on_terminal
       fi
+      echo "$RESULT" | jq '.invitations[]? | {waiting: .address, role, expiresAt}' | _clean_on_terminal
       ;;
     grant|update|revoke|revoke-all)
-      # Access mutations are web-only: grants create
-      # durable ACLs that outlive the token, so they require an interactive
-      # login — an API token gets 403 from the platform.
-      _web_only "Managing collaborator access" "access"
-      return 1
+      # A grant outlives the token, so an API token can only ask for the
+      # change; the owner approves it in the browser.
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --role) [ $# -ge 2 ] || { echo "Error: --role requires a value" >&2; exit 1; }; role="$2"; shift 2 ;;
+          -*) echo "Unknown flag: $1" >&2; exit 1 ;;
+          *) [ -z "$person" ] || { echo "$ACCESS_USAGE" >&2; exit 1; }; person="$1"; shift ;;
+        esac
+      done
+      # Each command takes a person except revoke-all, and only grant and update a role.
+      case "$sub:${person:+person}:${role:+role}" in
+        grant:person:*|update:person:role|revoke:person:|revoke-all::) ;;
+        *) echo "$ACCESS_USAGE" >&2; exit 1 ;;
+      esac
+      _ask_sharing "$(jq -cn --arg s "$sub" --arg p "$person" --arg r "$role" \
+        '{kind: (if $s == "update" then "role" else $s end)}
+         + (if $p == "" then {} elif $s == "grant" then {email: $p} else {collaborator: $p} end)
+         + (if $r == "" then {} else {role: $r} end)')"
       ;;
     *)
-      echo "Usage: vibe access list|grant|update|revoke|revoke-all [args]" >&2
-      echo "(grant/update/revoke open in the web dashboard — access changes need an interactive login)" >&2
+      echo "$ACCESS_USAGE" >&2
       exit 1
       ;;
   esac
@@ -4075,14 +4481,10 @@ NODE
   local skill_dir deps_dir deps_key lock waiting=""
   skill_dir="$(_resolve_skill_dir)"
   deps_key="$CLI_VERSION"
-  # A released skill ships its runtime bundles built, and no RELEASES.md. A
-  # checkout of the platform repository (the skill folder holds RELEASES.md)
-  # builds them from its sources before each run; the build rewrites only a
-  # bundle that changed. Its packages install apart from the release of the
-  # same version, keyed by its package.json, so neither loads the other's.
-  if [ -f "$skill_dir/RELEASES.md" ] && [ -f "$skill_dir/../../scripts/build/sync-dev-runtime.mjs" ]; then
-    node "$skill_dir/../../scripts/build/sync-dev-runtime.mjs" \
-      || { echo "Error: could not build the local runtime from the platform sources; run bun install --frozen-lockfile in src first." >&2; exit 1; }
+  _sync_dev_runtime "$skill_dir"
+  # A checkout's packages install apart from the release of the same version,
+  # keyed by its package.json, so neither loads the other's.
+  if [ "$DEV_RUNTIME_CHECKOUT" = 1 ]; then
     deps_key="$CLI_VERSION-checkout-$(cksum < "$skill_dir/package.json" | cut -d ' ' -f 1)"
   fi
   deps_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime/$deps_key"
@@ -4158,10 +4560,13 @@ _print_command_help() {
       printf '%s\n' "Usage: vibe secrets $sub$([ "$sub" = audit ] && echo " [NAME]")" "Show secret metadata only; stored values are never returned."
       return ;;
     access:list)
-      printf '%s\n' "Usage: vibe access list" "List collaborators and roles for the current vibe."
+      printf '%s\n' "Usage: vibe access list" "List this vibe's collaborators and their roles, and its waiting invitations (email addresses partly hidden)."
       return ;;
     access:grant|access:update|access:revoke|access:revoke-all)
-      printf '%s\n' "Usage: vibe access $sub" "Access changes are owner-only and completed in the web dashboard; this command exits non-zero."
+      printf '%s\n' "$ACCESS_USAGE" "Asks to change who has access. Prints a link that works for 1 hour; nothing changes until the vibe's owner opens it and presses Approve." "In a terminal it waits up to 10 minutes and exits 0 only if the change was approved and accepted. When its output is not a terminal, as in a script or for an AI agent, it prints the link and exits 0 without waiting."
+      return ;;
+    access:status)
+      printf '%s\n' "Usage: vibe access status <request-id>" "Show the result of a change asked for with vibe access or vibe settings. Exits 0 only if the change was approved and accepted. An accepted grant does not mean the person has access yet: check vibe access list."
       return ;;
     r2:upload)
       printf '%s\n' "Usage: vibe files upload <path> --key <key> [--content-type ct] [--ttl 300] [--preview]" "Upload a local file through a signed upload URL (Pro)."
@@ -4189,20 +4594,21 @@ _print_command_help() {
     init) printf '%s\n' "Usage: vibe init [--template <name>] <slug> [--title \"My App\"] [--storage kv|sql] [--visibility private] [--adopt]" "Create a vibe and write .vibe-coded.json. --adopt links this folder to a vibe you already own and works with --template <name> to copy the template's files." "For a vibe someone shared with you, vibe init <owner>/<slug> points you to: vibe connect <owner>/<slug>" ;;
     templates) printf '%s\n' "Usage: vibe templates" "List the runnable starter templates served by the platform." ;;
     list) printf '%s\n' "Usage: vibe list" "List your vibes; * marks the current folder's vibe. No manifest needed." ;;
-    source) printf '%s\n' "Usage: vibe source [path]" "List deployed source paths, sizes and etags, or write a file's exact bytes to stdout. Uses .vibe-coded.json." ;;
-    dev) printf '%s\n' "Usage: vibe dev [--port N] [--reset] [--generation current] | vibe dev seed <file.sql>" "Run the worker and local storage on this machine; --reset clears local state. Works before vibe init: the folder needs a worker or index.html." "Signed in, it reads your plan once (Free: no SQL or files). Runs the current props runtime; other generations are refused." "On first run of each skill version, installs miniflare, esbuild, chokidar and acorn with npm in ${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime." ;;
+    source) printf '%s\n' "Usage: vibe source [path] | vibe source --migrations [--production]" "List deployed source paths, sizes and etags, or write a file's exact bytes to stdout. Uses .vibe-coded.json." "--migrations puts back the files in migrations/ that the preview database has run (--production: the production database), when no copy is left. It never overwrites a file that differs." ;;
+    dev) printf '%s\n' "Usage: vibe dev [--port N] [--reset] [--as <name>|anonymous] [--generation current] | vibe dev seed <file.sql>" "Run the worker and local storage on this machine. vibe dev runs migrations/*.sql on the local database at start and on save, and --reset starts the local data over. Needs no vibe init: the folder needs a worker or index.html." "env.VIBE_CALLER.get() answers a made-up owner; --as maria answers a made-up signed-in person with no role, and --as anonymous no one. Every local request can still write." "A worker needs vibe login first: vibe dev reads your plan at start (Free: no SQL or files). Runs the current props runtime; other generations are refused." "On first run of each skill version, installs miniflare, esbuild, chokidar and acorn with npm in ${XDG_CACHE_HOME:-$HOME/.cache}/vibe-coded/dev-runtime." ;;
     preview|deploy) printf '%s\n' "Usage: vibe preview [--prune|--no-prune]" "Mirror local source to preview and wait for its build." "Uploads are limited to 60 an hour per account and 100 per address, separate from the build allowance." ;;
     publish) printf '%s\n' "Usage: vibe publish [--open] [--force]" "Promote the live preview build to production. Stops when a file changed since the last vibe preview or when production already serves that build; --force promotes anyway. --open opens the app, or its sharing page while it is private, in your browser." "Preview data does not carry to production; production keeps its own data." ;;
     status) printf '%s\n' "Usage: vibe status [--plan]" "Show live preview/production build IDs and recent build history." "--plan shows your plan instead: monthly calls, vibes, preview builds and source uploads used. No .vibe-coded.json needed." ;;
     urls) printf '%s\n' "Usage: vibe urls" "Print preview and production app/MCP endpoints." ;;
     fetch) printf '%s\n' "Usage: vibe fetch <path> [--production] [--headers|-i] [--method M] [--header 'K: V'] [--data <string|@file>]" "Fetch a deployed route as the owner, including from a private vibe. Targets the preview build; --production targets production. GET by default; --header is repeatable. Authorization and Cookie never reach the worker. For a machine endpoint, send a dedicated secret in X-Webhook-Token and check it against await env.VIBE_SECRETS.get('SYNC_TOKEN') in the worker; create it with vibe secrets create SYNC_TOKEN (Pro). Provider signature headers and X-Webhook-* are forwarded." "" "2xx and 3xx responses succeed. Redirects are not followed; 3xx prints the Location header when present." "--headers (-i) prints the status line and all response headers except cookies before the body." "The → owner/slug (env) line goes to stderr; stdout carries only the response." ;;
     call) printf '%s\n' "$CALL_USAGE" "Pass one JSON object inline, from a file (@args.json), or from stdin (-)." "Call one live MCP tool as the owner and print its text result. Targets the preview build; --production targets production." "The → owner/slug (env) line goes to stderr; stdout carries only the result." ;;
-    sql) printf '%s\n' "Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write]" "Run one SQL statement on the vibe's own database as the owner (Pro or Pro+; after a downgrade to Free, reads and most DELETEs still run). Targets the preview database; --production the published one." "Read-only by default: only SELECT (or WITH ... SELECT) runs. --write runs INSERT, UPDATE, DELETE or REPLACE. Schema changes (CREATE, ALTER, DROP, PRAGMA) are refused: make them in the worker's code." "List tables with vibe sql \"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'\" and a table's columns with vibe sql \"SELECT * FROM pragma_table_xinfo('notes')\" (PRAGMA statements are refused)." "Put values in --params for ? placeholders; numbers bind as numbers, so send a value for a TEXT column as a string (\"42\", not 42); pass a whole number past 9007199254740991 as a string." "Prints the column names, then each row, as JSON arrays on stdout, at most 1,000 rows and 1 MB; the summary goes to stderr." "It runs on the platform, not on vibe dev's local database: vibe dev seed <file.sql> applies SQL there." ;;
+    sql) printf '%s\n' "Usage: vibe sql \"<statement>\" [--params '[1, \"a\"]'] [--production] [--write] | vibe sql --reset-preview [--force]" "Run one SQL statement on the vibe's own database as the owner (Pro or Pro+; after a downgrade to Free, reads and most DELETEs still run). Targets the preview database; --production the published one." "Read-only by default: only SELECT (or WITH ... SELECT) runs. --write runs INSERT, UPDATE, DELETE or REPLACE. Schema changes (CREATE, ALTER, DROP, PRAGMA) are refused. Put table changes in a new file in migrations/." "--reset-preview --force deletes every row and table in the preview database, never the production one, so the next preview build runs every file in migrations/ again. Use it when a file that ran on preview must change because it fails on production." "List tables with vibe sql \"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB '_cf_*'\" and a table's columns with vibe sql \"SELECT * FROM pragma_table_xinfo('notes')\" (PRAGMA statements are refused)." "Put values in --params for ? placeholders; numbers bind as numbers, so send a value for a TEXT column as a string (\"42\", not 42); pass a whole number past 9007199254740991 as a string." "Prints the column names, then each row, as JSON arrays on stdout, at most 1,000 rows and 1 MB; the summary goes to stderr." "It runs on the platform, not on vibe dev's local database: vibe dev seed <file.sql> applies SQL there." ;;
+    kv) printf '%s\n' "Usage: vibe kv ls [<prefix>] [--cursor <cursor>] [--production] | vibe kv get <key> [--production]" "Read the vibe's key-value data (env.VIBE_STORAGE) as the owner, on every plan. Targets the preview data; --production the published vibe's. Read-only." "ls prints at most 100 keys, each as a JSON string, with its metadata and expiry; when there may be more it prints the command for the next page." "get writes the value to stdout, byte for byte to a pipe or file. A value over 1 MB as JSON or base64 is cut and the command fails." "A key or prefix that starts with - goes last, after --. It reads the platform's data, not vibe dev's local storage." ;;
     connect) printf '%s\n' "Usage: vibe connect [<owner>/<slug>] [--name N] [--oauth|--token] [--print|--revoke]" "Register or revoke a scoped MCP connection in Claude Code: this vibe, or <owner>/<slug> for a vibe shared with you." "--token registers it with a connection token$([ "$CONNECT_AUTH_DEFAULT" = token ] && echo " (the default)"); --oauth registers it with no token, and Claude Code signs in through your browser$([ "$CONNECT_AUTH_DEFAULT" = oauth ] && echo " (the default)")." "--print creates a real connection token and prints its command (with --oauth, only the command). Revoke it with: vibe connect [<owner>/<slug>] --revoke" ;;
     logs) printf '%s\n' "Usage: vibe logs [build-id] | vibe logs --live [--production]" "Show build logs; defaults to the last build started from this machine; vibe logs <id> for another." "--live shows what the running vibe prints, as each call ends (Pro or Pro+): each call that prints or fails, then its console output and errors. Targets the preview build; --production targets production. Ctrl-C stops it; it stops by itself after an hour." "Lines appear when the call that printed them ends. Nothing is saved, so --live shows only the calls that end while it runs. On any plan, vibe dev shows what your vibe prints on your own machine." ;;
-    settings) printf '%s\n' "Usage: vibe settings [--title T] [--visibility private|unlisted|public] [--interaction public|public_read|authenticated|invite_only]" "View settings or update the title; exposure changes are web-only and exit non-zero." ;;
-    access) printf '%s\n' "Usage: vibe access list|grant|update|revoke|revoke-all [args]" "List access in the CLI; owner-only mutations are completed on the website." ;;
-    secrets) printf '%s\n' "Usage: vibe secrets list|create|update|delete|audit [NAME]" "Manage write-only worker secrets (Pro). Authorization and Cookie never reach the worker. For a machine endpoint, create a dedicated secret with vibe secrets create SYNC_TOKEN, send it in X-Webhook-Token and check it against await env.VIBE_SECRETS.get('SYNC_TOKEN') in the worker. Provider signature headers and X-Webhook-* are forwarded. See references/platform-patterns.md for the webhook inbox recipe, including the website step for anonymous access." ;;
+    settings) printf '%s\n' "Usage: vibe settings [--title T] [--visibility private|unlisted|public] [--interaction public|public_read|authenticated|invite_only]" "View settings, change the title, or ask to change visibility and interaction policy. Asking prints a link that works for 1 hour; nothing changes until the vibe's owner opens it and presses Approve." "In a terminal it waits up to 10 minutes and exits 0 only if the change was approved and accepted. When its output is not a terminal, as in a script or for an AI agent, it prints the link and exits 0 without waiting; vibe access status <request-id> shows the result." ;;
+    access) printf '%s\n' "$ACCESS_USAGE" "List who has access, or ask to change it. The vibe's owner approves changes in a browser. See vibe help access grant." ;;
+    secrets) printf '%s\n' "Usage: vibe secrets list|create|update|delete|audit [NAME]" "Manage write-only worker secrets (Pro). Authorization and Cookie never reach the worker. For a machine endpoint, create a dedicated secret with vibe secrets create SYNC_TOKEN, send it in X-Webhook-Token and check it against await env.VIBE_SECRETS.get('SYNC_TOKEN') in the worker. Provider signature headers and X-Webhook-* are forwarded. See references/platform-patterns.md for the webhook inbox recipe, including the approval step for anonymous access." ;;
     r2) printf '%s\n' "Usage: vibe files upload|download|url|ls|rm|usage [args]" "Manage the current vibe's stored files. Uploading needs Pro; on Free you can still list, download and delete kept files." \
           "  upload <path> --key <key>     download <key> --to <path>     url <key>" \
           "  ls [prefix]                   rm <key>                       usage" \
@@ -4264,6 +4670,8 @@ fi
 
 if [ $# -ge 2 ]; then
   for help_arg in "${@:2}"; do
+    # After --, vibe kv takes a key, which may be named --help.
+    [ "$1" = kv ] && [ "$help_arg" = "--" ] && break
     if [ "$help_arg" = "--help" ] || [ "$help_arg" = "-h" ]; then
       help_sub="${2:-}"
       [[ "$help_sub" == -* ]] && help_sub=""
@@ -4295,6 +4703,7 @@ case "${1:-help}" in
   fetch)           shift; cmd_fetch "$@" ;;
   call)            shift; cmd_call "$@" ;;
   sql)             shift; cmd_sql "$@" ;;
+  kv)              shift; cmd_kv "$@" ;;
   connect)         shift 2>/dev/null || true; cmd_connect "$@" ;;
   logs)            shift 2>/dev/null || true; cmd_logs "$@" ;;
   settings)        shift 2>/dev/null || true; cmd_settings "$@" ;;
@@ -4323,12 +4732,14 @@ case "${1:-help}" in
     echo "  status [--plan]              Show vibe info + recent builds (--plan: plan, calls, vibes, build allowance)"
     echo "  urls                         Show all endpoints (app, MCP)"
     echo "  fetch <path> [--production] [-i] [--method M] [--header 'K: V'] [--data D]  Fetch a preview route as the owner"
-    echo "  call <tool> [json | @args.json | -] [--production]  Call one MCP tool on the preview build as you"
+    echo "  call <tool> [json | @args.json | -] [--production]  Call one MCP tool as the owner (preview; --production for production)"
     echo "  sql \"<statement>\" [--params json] [--production] [--write]  Query the vibe's SQL database (read-only unless --write)"
+    echo "  sql --reset-preview [--force]  Empty the preview database, so a build runs every file in migrations/ again"
+    echo "  kv ls [<prefix>] | get <key> [--production]  Read the vibe's key-value data"
     echo "  connect [<owner>/<slug>] [--name N] [--print|--revoke]  Connect Claude Code to a vibe's tools (yours or shared)"
     echo "  logs [build-id]              Show build logs (the last build started from this machine if omitted)"
     echo "  settings [--title T] ...     View or update vibe settings"
-    echo "  access list                  List collaborators (changes on the website)"
+    echo "  access list|grant|update|revoke|revoke-all|status  List collaborators, or ask to change them (approved in the browser)"
     echo "  secrets list|create|update|delete|audit [NAME]  Manage secrets (Pro)"
     echo "  files upload|download|ls|... Manage stored files (upload: Pro)"
     echo "  delete                       Link to delete on the website"

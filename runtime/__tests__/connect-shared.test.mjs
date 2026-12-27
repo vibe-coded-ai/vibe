@@ -142,10 +142,12 @@ test('plain connect followed by repeated --print keeps the registered token unti
 test('vibe connect rejects a malformed owner/slug before any request', () => {
   const { run, cleanup } = setup();
   try {
-    const r = run(['connect', 'Alice/notes', '--print'], { body: MINTED });
-    assert.equal(r.status, 1);
-    assert.match(r.stderr, /invalid owner/);
-    assert.equal(r.calls.length, 0);
+    for (const [target, refusal] of [['Alice/notes', /invalid owner/], ['alice/notes.evil', /invalid vibeSlug/]]) {
+      const r = run(['connect', target, '--print', '--name', 'notes'], { body: MINTED });
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, refusal);
+      assert.equal(r.calls.length, 0);
+    }
   } finally {
     cleanup();
   }

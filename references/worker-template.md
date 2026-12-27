@@ -1,11 +1,8 @@
 # Worker template
 
-Start from the template that fits: through MCP read
+Start from a template: through MCP read
 `vibe-coded://templates/<name>` and `push_source` its files; through the CLI run
 `vibe init --template <name> <slug>`.
-
-- `tools`: key-value (every plan).
-- `tools-sql`: SQL (Pro or Pro+).
 
 ## Shape
 
@@ -60,41 +57,35 @@ export default {
 
 ## Rules
 
-On MCP `call_tool` and CLI `vibe call`, `@param` types are checked by the platform before the
-worker runs; a wrong type is refused with `Argument 'x' must be ...`. A direct
-HTTP request to `/api/<name>` reaches the worker unchecked.
-
-- One root file, `./worker.js` or `./worker.ts`. Local modules and npm packages
-  that run in the worker runtime are fine; Node-only modules (`fs`,
-  `child_process`, `net`, `module`) are not.
-- Tool functions are snake_case `async function`s with `env` as the last
-  parameter, and every tool has an entry in `apiFunctions`.
-- Return `{ success: true, data }` or `{ success: false, error }`.
-- Tools are called as `POST /api/<tool_name>`. Any other request that doesn't match
-  a static file reaches the worker too, so routes like `GET /api/items` or `/healthz` work
-  (not the paths of the worker's source files or of root files such as `package.json`).
-- SQL: create tables from write paths (`CREATE TABLE IF NOT EXISTS`), and treat
-  "no such table" on a read as empty; preview starts with an empty database.
-- Key-value: reads and lists see every earlier write; a value holds at most 7 MiB
-  (see `platform-patterns.md`).
+- One root file, `./worker.js` or `./worker.ts`, not both and not `src/worker.*`. Local modules and npm
+  packages that run in the worker runtime are fine; Node-only ones (`fs`, `child_process`, `net`,
+  `module`, native addons, Express) are not.
+- A tool is a snake_case `async function` with `env` as its last parameter, called as
+  `POST /api/<tool_name>`, and has an entry in `apiFunctions`.
+- On MCP `call_tool` and CLI `vibe call`, `@param` types are checked by the platform before the
+  worker runs, but not the items of a list; a wrong type is refused with `Argument 'x' must be ...`. A direct
+  HTTP request to `/api/<name>` reaches the worker unchecked, so check inputs in the tool.
+- Most other requests that match no static file reach the worker too, so routes like
+  `GET /api/items` work (not `/mcp`, `/files/`, its source files or root files such as `package.json`).
+- All records are one shared set: anyone who can read the vibe can read whatever its tools and
+  routes return, for any argument, unless the code checks [who is calling](platform-patterns.md#who-is-calling).
+- Storage limits and how to make SQL tables: [platform-patterns.md](platform-patterns.md).
 
 ## Background work and logs
 
-The worker's fetch method accepts `ctx`; register background work before returning:
+The worker's fetch method accepts `ctx`:
 
 ```javascript
 async fetch(request, env, ctx) {
-  ctx.waitUntil(env.VIBE_STORAGE.put('last-request', request.url));
+  ctx.waitUntil(env.VIBE_STORAGE.put('last-visit', new Date().toISOString()));
   return new Response('Accepted', { status: 202 });
 }
 ```
 
 Work registered with `ctx.waitUntil` before returning runs for at most 30 seconds
 after the response is sent. Work still running then is cancelled: its `catch` and
-`finally` blocks do not run, so it cannot record the failure. Its storage calls
-count against the same per-request budget.
+`finally` blocks do not run. Its storage calls count against the same per-request budget.
 
 `vibe logs` (MCP: `logs`) shows build logs. `vibe logs --live [--production]`
 shows what the running vibe prints, as each call ends (Pro); over MCP, `call_tool`
-and `fetch_page` return it with `include_logs: true`. Nothing is saved, so
-a call that ends while nobody watches leaves nothing. `vibe dev` shows it on any plan.
+and `fetch_page` return it with `include_logs: true`. Nothing is saved. `vibe dev` shows it on any plan.

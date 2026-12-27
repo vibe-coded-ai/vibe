@@ -43,7 +43,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
 echo "Downloading skill from $ZIP_URL ..."
-curl -fsSL "$ZIP_URL" -o "$TMP/skill.zip"
+curl -fsS "$ZIP_URL" -o "$TMP/skill.zip"
 unzip -q "$TMP/skill.zip" -d "$TMP/extract"
 [ -f "$TMP/extract/vibe-coded-ai/SKILL.md" ] || { echo "error: unexpected archive layout" >&2; exit 1; }
 

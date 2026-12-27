@@ -19,7 +19,7 @@ function bump(version, part) {
 
 // Runs `vibe templates` with stubbed public API and version responses;
 // counts only the version checks.
-function run({ published, cached, cacheAgeDays = 0, env = {}, cmd = 'templates', installed }) {
+function run({ published, cached, cacheAgeDays = 0, env = {}, cmd = 'templates', installed, failed = false }) {
   const root = mkdtempSync(join(tmpdir(), 'vibe-update-'));
   const home = join(root, 'home');
   const bin = join(root, 'bin');
@@ -30,8 +30,8 @@ function run({ published, cached, cacheAgeDays = 0, env = {}, cmd = 'templates',
     '#!/usr/bin/env bash',
     'if [[ "$*" == */api/v1/templates* ]]; then printf \'%s\\n200\' \'{"success":true,"templates":[]}\'; exit 0; fi',
     'echo "$*" >> "$STUB_LOG"',
-    'if [ -z "$STUB_PUBLISHED" ]; then exit 22; fi',
-    'printf "%s\\n" "$STUB_PUBLISHED"',
+    '[ -z "$STUB_PUBLISHED" ] || printf "%s\\n" "$STUB_PUBLISHED"',
+    'exit "$STUB_EXIT"',
   ].join('\n'), { mode: 0o755 });
   const cache = join(home, '.vibe-coded', 'latest-version');
   if (cached !== undefined) {
@@ -50,7 +50,7 @@ function run({ published, cached, cacheAgeDays = 0, env = {}, cmd = 'templates',
   }
   const result = spawnSync('bash', [bin_, cmd], {
     encoding: 'utf8',
-    env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log, STUB_PUBLISHED: published ?? '', ...env },
+    env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, STUB_LOG: log, STUB_PUBLISHED: published ?? '', STUB_EXIT: failed || !published ? '22' : '0', VIBE_NO_UPDATE_CHECK: '', ...env },
   });
   const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [];
   const cacheAfter = existsSync(cache) ? readFileSync(cache, 'utf8') : null;
@@ -66,7 +66,7 @@ test('prints one stderr line when a newer version is published, and caches it', 
   assert.match(r.stderr, /curl -fsSL https:\/\/vibe-coded\.ai\/install\.sh \| sh/);
   assert.doesNotMatch(r.stdout, /is available/);
   assert.equal(r.calls.length, 1);
-  assert.match(r.calls[0], /--max-time 2 .*skill-version\.txt/);
+  assert.match(r.calls[0], /--max-time 2 https:\/\/vibe-coded\.ai\/skill-version\.txt$/);
   assert.equal(r.cacheAfter, newer);
 });
 
@@ -90,10 +90,12 @@ test('uses a fresh cache without a request; refreshes a day-old one', () => {
 });
 
 test('network failure or junk is silent and never fails the command', () => {
-  for (const published of ['', '<html>not found</html>', '9.9.9; rm -rf /']) {
-    const r = run({ published });
+  for (const answer of [{ published: '' }, { published: bump(CURRENT, 1), failed: true }, { published: '<html>not found</html>' }, { published: '9.9.9; rm -rf /' }]) {
+    const r = run(answer);
     assert.equal(r.status, 0);
+    assert.equal(r.calls.length, 1);
     assert.equal(r.stderr, '');
+    assert.equal(r.cacheAfter, null);
   }
 });
 
@@ -126,13 +128,14 @@ test('installer only suggests login when signed out and PATH edits when needed',
         }));
         writeFileSync(join(stubBin, 'curl'), [
           '#!/bin/sh',
+          '[ "$1" = -fsS ] || exit 1',
           '[ "$2" = https://vibe-coded.ai/vibe-coded-ai-skill.zip ] || exit 1',
           '[ "$3" = -o ] || exit 1',
-          ': > "$4"',
+          'echo archive > "$4"',
         ].join('\n'), { mode: 0o755 });
         writeFileSync(join(stubBin, 'unzip'), [
           '#!/bin/sh',
-          '[ "$3" = -d ] || exit 1',
+          '[ "$(cat "$2")" = archive ] && [ "$3" = -d ] || exit 1',
           'mkdir -p "$4"',
           'cp -R "$STUB_SKILL_DIR" "$4/vibe-coded-ai"',
         ].join('\n'), { mode: 0o755 });
@@ -146,6 +149,8 @@ test('installer only suggests login when signed out and PATH edits when needed',
             VIBE_AGENTS_SKILLS_DIR: join(home, '.agents', 'skills'),
             VIBE_BACKUP_DIR: join(home, '.vibe-coded', 'skill-backups'),
             STUB_SKILL_DIR: skill,
+            // The archive's address is the installer's own, not one it inherits.
+            ZIP_URL: 'https://other.invalid/skill.zip',
           },
         });
         assert.equal(result.status, 0, result.stderr);

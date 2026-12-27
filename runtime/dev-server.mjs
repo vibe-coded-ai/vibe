@@ -21,12 +21,13 @@
 
 import { createServer as createNetServer } from 'node:net';
 import { createServer } from 'node:http';
-import { readFileSync, existsSync, rmSync, mkdirSync, copyFileSync, writeFileSync, statSync, lstatSync, realpathSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, rmSync, mkdirSync, copyFileSync, writeFileSync, statSync, lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve, extname, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { splitSqlStatements } from './sql-statements.mjs';
+import { checkMigrationList, MIGRATIONS_TABLE, runMigrations } from './d1-migrations.js';
 import { downloadOnlyHeaders, isInlineMediaType } from './content-type.js';
 import { isForwardableHeader, BLOCKED_RESPONSE_HEADERS } from './dispatch-header-policy.mjs';
 import { extractToolsWithWarnings } from './mcp-tools.mjs';
@@ -83,11 +84,18 @@ async function loadDeps() {
 const GENERATIONS = Object.assign(Object.create(null), { current: 'props', props: 'props' });
 
 function parseArgs(argv) {
-  const opts = { port: 8787, reset: false, seed: null, generation: 'props' };
+  const opts = { port: 8787, reset: false, seed: null, generation: 'props', as: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--port') opts.port = parseInt(argv[++i], 10);
     else if (a === '--reset') opts.reset = true;
+    else if (a === '--as') {
+      opts.as = argv[++i];
+      if (!opts.as || opts.as.startsWith('--')) {
+        console.error('Error: --as takes a made-up name, or anonymous for no signed-in caller: vibe dev --as maria');
+        process.exit(1);
+      }
+    }
     else if (a === '--generation') opts.generation = GENERATIONS[argv[++i]];
     else if (a === 'seed') {
       opts.seed = argv[++i];
@@ -461,7 +469,7 @@ function ignoreRegex(pattern) {
   return new RegExp(regex + (directory ? '/' : '(/|$)'), 's');
 }
 
-export function createVibeIgnore(root) {
+export function createVibeIgnore(root, { includeSql = false } = {}) {
   let source, rules = [], realRoot;
   const ignoredBelow = (base, file) => {
     const path = relative(base, file).split('\\').join('/');
@@ -469,7 +477,8 @@ export function createVibeIgnore(root) {
     // Mandatory local-only exclusions cannot be re-included.
     // In any letter case: a case-insensitive disk stores and opens .DEV.VARS as .dev.vars.
     if (/^(dist|\.vibe-coded)\/|(^|\/)(node_modules|\.git)\//i.test(path)
-      || /(^|\/)(\.git|\.vibeignore|\.vibe-coded\.json(\.[^/]*)?|\.DS_Store|\.gitignore|\.env[^/]*|\.dev\.vars|[^/]*\.(map|sql)|\.aider[^/]*)(\/|$)/i.test(path)
+      || /(^|\/)(\.git|\.vibeignore|\.vibe-coded\.json(\.[^/]*)?|\.DS_Store|\.gitignore|\.env[^/]*|\.dev\.vars|[^/]*\.map|\.aider[^/]*)(\/|$)/i.test(path)
+      || (!includeSql && /\.sql(\/|$)/i.test(path))
       || /(^|\/)(\.claude|\.cursor|\.codex|\.agents|\.gemini|\.windsurf|\.continue|\.aider|\.vscode|\.idea|\.zed)(\/|$)/i.test(path)
       || /^(AGENTS|CLAUDE|GEMINI|MODEL|[^/]*-MODEL|OBSERVATIONS|SPEC|TODO|NOTES|README)\.md$/i.test(path)) return true;
     const ignoreFile = join(root, '.vibeignore');
@@ -499,6 +508,64 @@ export function createVibeIgnore(root) {
     }
     return real !== absolute && ignoredBelow(realRoot, real);
   };
+}
+
+// ── SQL migration files ───────────────────────────────────────────────────────
+const migrationsDir = resolve('migrations');
+const isUploadIgnored = createVibeIgnore(process.cwd(), { includeSql: true });
+const RELOAD_BLOCKED = '✗ The worker will not reload until this is fixed:';
+
+/** True for a .sql file under migrations/ that .vibeignore does not leave out. */
+function isMigration(file) {
+  return file.startsWith(migrationsDir + sep) && /\.sql$/i.test(file) && !isUploadIgnored(file);
+}
+
+function migrationNames() {
+  if (!lstatSync(migrationsDir, { throwIfNoEntry: false })?.isDirectory()) return [];
+  return readdirSync(migrationsDir, { recursive: true })
+    .filter(name => isMigration(join(migrationsDir, name)) && lstatSync(join(migrationsDir, name)).isFile()).sort();
+}
+
+/**
+ * Runs the pending files on the local database with the platform's own runner,
+ * and throws its message, in local words, when a file is refused or fails.
+ */
+async function runLocalMigrations(mf) {
+  const names = migrationNames();
+  if (PLAN === 'free') {
+    if (names.length) throw new Error('SQL files in migrations/ need Pro ($9/mo) or Pro+ ($20/mo): vibe-coded.ai/pricing. After upgrading, restart vibe dev. To stay on Free, remove migrations/ or list it in .vibeignore.');
+    return;
+  }
+  let files = [];
+  try {
+    const nested = names.filter(name => name.includes(sep)).map(name => `migrations/${name}`);
+    if (nested.length) throw new Error(`Put migration files directly in migrations/, named like migrations/0001_create_items.sql, not in a folder inside it: ${nested.join(', ').replace(/\p{Cc}/gu, '?')}.`);
+    if (names.length) files = checkMigrationList(names.map(name => ({
+      name, sql: readFileSync(join(migrationsDir, name), 'utf8'),
+    })));
+  } catch (err) {
+    throw new Error(`${err.message} If another tool uses migrations/, list it in .vibeignore.`);
+  }
+  const db = await mf.getD1Database('VIBE_D1');
+  if (!files.length) {
+    // With no files, only a database that ran some has anything to check.
+    const record = await db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${MIGRATIONS_TABLE}' COLLATE NOCASE`).first();
+    if (!record) return;
+  }
+  // Local rows are not charged, so the runner's bookings do nothing.
+  const host = { db, async requireWrite() {}, debitSchemaRead() {}, bookBatch() {}, bookFailure() {} };
+  for (;;) {
+    const { applied, remaining, problem } = await runMigrations({ env: 'local', plan: PLAN }, files, Date.now(), host);
+    for (const name of applied) console.log(`Ran migrations/${name}`);
+    if (problem) {
+      let message = problem.message.replace('push again', 'save it').replace('Push again', 'Save it');
+      if (problem.kind === 'refused' && (message.includes('has already run') || message.startsWith('This database already has tables'))) {
+        message += ' Or clear all local data (SQL, key-value and files) and start over: vibe dev --reset';
+      }
+      throw new Error(message);
+    }
+    if (!remaining) return;
+  }
 }
 
 // ── Static file fallback (serves the user's frontend) ─────────────────────────
@@ -637,6 +704,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const manifest = loadManifest();
   manifest.generation = opts.generation;
+  manifest.as = opts.as;
   // Local props dispatch cannot infer entitlement from an unavailable plan.
   if (opts.seed && PLAN === 'free') {
     console.error('Error: no local SQL database to seed: your plan is Free, and a Free vibe has no SQL storage once deployed. SQL requires Pro ($9/mo) or Pro+ ($20/mo): vibe-coded.ai/pricing. Tell your agent: "use key-value storage".');
@@ -686,6 +754,15 @@ async function main() {
 
   const secrets = loadDevVars();
   const mf = new Miniflare(miniflareOptions(secrets));
+  try {
+    await runLocalMigrations(mf);
+  } catch (err) {
+    if (opts.seed) {
+      await mf.dispose();
+      throw err;
+    }
+    console.error(`${RELOAD_BLOCKED} ${err.message}`);
+  }
 
   // Forward a request to the worker via Miniflare.
   const dispatch = async (method, url, headers, body, internal) => {
@@ -814,23 +891,25 @@ async function main() {
   }
   printBanner(manifest, opts.port, tools);
 
-  // Hot-reload: rebundle worker + reload Miniflare on change. Persisted D1/KV/R2
-  // survive because they live on disk under .vibe-coded/dev/. Watch only the
-  // worker source — not the whole project — to avoid rebundling on frontend edits.
-  const workerDir = dirname(workerFile);
-  const watchPaths = workerDir === resolve('.') ? [workerFile] : [workerFile, workerDir];
-  const watcher = chokidar.watch(watchPaths, {
+  // Hot-reload: run new migration files, rebundle worker + reload Miniflare on change.
+  // Persisted D1/KV/R2 survive because they live on disk under .vibe-coded/dev/. Watch only the
+  // worker source and migrations/, which may be created later — not the whole project — to avoid
+  // rebundling on frontend edits.
+  const watcher = chokidar.watch([workerFile, migrationsDir], {
     ignoreInitial: true,
-    // Directories are pruned by name so the watcher never descends into them.
-    ignored: (file, stats) => stats?.isDirectory()
-      ? /(^|\/)(node_modules|dist|\.git|\.vibe-coded)$/.test(file)
-      : stats?.isFile() === true && isIgnored(file),
+    ignored: (file, stats) => stats?.isFile() === true && (file === workerFile ? isIgnored(file) : !isMigration(file)),
   });
   let reloading = false, pending = false;
   const reload = async () => {
     if (reloading) { pending = true; return; } // coalesce edits during a rebuild
     reloading = true;
     try {
+      try {
+        await runLocalMigrations(mf);
+      } catch (err) {
+        console.error(`${RELOAD_BLOCKED} ${err.message}`);
+        return;
+      }
       const nextWorkerSources = await bundleWorker(workerFile, join(devDir, 'worker.js'));
       const missing = await checkFetchHandler(workerFile, join(devDir, 'worker.js'));
       if (missing) throw new Error(missing);
@@ -849,6 +928,9 @@ async function main() {
   };
   watcher.on('change', reload);
   watcher.on('add', reload);
+  watcher.on('unlink', reload);
+  // chokidar stops watching a folder that is removed; adding it again waits for its return.
+  watcher.on('unlinkDir', (dir) => { if (dir === migrationsDir) watcher.add(dir); });
 
   const shutdown = async () => {
     console.log('\nShutting down…');
@@ -875,11 +957,12 @@ function printBanner(manifest, port, tools) {
   console.log(`  Local:   http://127.0.0.1:${port}`);
   console.log(`  API:     http://127.0.0.1:${port}/api/<function>`);
   console.log(`  MCP:     http://127.0.0.1:${port}/mcp  (${tools.length} tool${tools.length === 1 ? '' : 's'})`);
+  console.log(`  Caller:  ${manifest.as === 'anonymous' ? 'no one signed in' : manifest.as ? `${manifest.as}, a made-up person with no role` : 'a made-up owner'} (VIBE_CALLER; --as <name> or --as anonymous changes it)`);
   console.log(`  Runtime: current`);
   console.log(`  State:   .vibe-coded/dev/  (${PLAN === 'free' ? 'key-value' : 'SQL, key-value and files'}, persisted)`);
   const planLines = PLAN_LINES[PLAN];
   planLines.forEach((line, i) => console.log(`  ${i ? '        ' : 'Plan:   '} ${line}`));
-  console.log('  Watching worker for changes — Ctrl-C to stop.');
+  console.log(`  Watching worker${existsSync(migrationsDir) ? ' and migrations/' : ''} for changes — Ctrl-C to stop.`);
   if (needsViteBuild(process.cwd())) {
     console.log('');
     console.log('  UI:      NOT served here — this is a Vite app and vibe dev does not build it,');
