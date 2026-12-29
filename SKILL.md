@@ -1,6 +1,6 @@
 ---
 name: vibe-coded-ai
-version: 0.14.0
+version: 0.15.0
 description: Build, host, and connect vibes on vibe-coded.ai from your coding agent — data stores your AI reads and writes through MCP tools, or static and Vue web apps. Covers the whole lifecycle — scaffold, run locally, preview, publish, connect an AI client — plus settings, access, and secrets.
 allowed-tools:
   - Bash
@@ -26,12 +26,12 @@ A **vibe** is an app at `https://{userSlug}--{vibeSlug}.vibe-coded.app` with its
 storage and, usually, MCP tools the user's AI can call.
 
 Run `vibe <action>` with Bash, or this skill's `bin/vibe` when `vibe` is not on PATH.
-`vibe help <command>` explains a command. Errors are plain sentences: do what they say.
+`vibe help <command>` explains a command. When an error states a next step, follow it.
 When the CLI prints a web link (visibility, access, delete), give it to the user.
 
 ## 1. Pick the path
 
-Ask (with `AskUserQuestion`) only if the request doesn't make it obvious:
+Ask (with `AskUserQuestion`) only if the request doesn't determine it:
 
 | The user wants | Start with |
 |---|---|
@@ -55,7 +55,7 @@ what is left of it.
    `index.html` or use the project's own dev server.
 3. **Preview:** `vibe preview` uploads, builds and deploys. Check the reported tool count, and
    pages with `vibe fetch /`. Batch your edits: every build uses monthly calls.
-4. **Prove it works (required).** Fetch each page and route. With tools, `vibe call` calls
+4. **Verify (required).** Fetch each page and route. With tools, `vibe call` calls
    one as the owner, on preview unless you add `--production`. If they write, create a record,
    find its id in the list, and delete it (here the template's tools; use your own names):
    ```bash
@@ -81,13 +81,13 @@ what is left of it.
   example values. `[limit]` marks an optional parameter; `{?number}` means nullable, not optional.
 - **Return what the next step needs:** writes return the saved record with its `id`, lists
   return newest first, errors are a sentence the AI can act on.
-- **Rules that must hold** (no double booking, stock never below zero): two people can save at
-  once, so checking and then saving is not enough. Use the
-  [safe order](references/platform-patterns.md#rules-that-must-hold-when-two-people-save-at-once).
+- **Concurrent saves:** a check followed by a save is not atomic. For rules such as no double
+  booking or stock never below zero, use the
+  [safe order](references/platform-patterns.md#rules-under-concurrent-saves).
 - **Dates:** the worker runs in UTC. For records that belong to a day, take a `date`
   parameter (`YYYY-MM-DD`, the user's local date) and show it as saved: `new Date('2027-01-01')`
   can display as the day before.
-- **Don't build auth into tools.** The platform decides who can read and write (section 5).
+- **Tools need no auth code.** The platform decides who can read and write (section 5).
   For webhooks and cron, Authorization and Cookie never reach the worker; use
   `X-Webhook-Token` ([references/platform-patterns.md](references/platform-patterns.md#endpoints-for-machines-webhooks-cron)).
 
@@ -149,7 +149,7 @@ someone shared with you, run `vibe connect <owner>/<slug>`.
 
 Read [references/worker-template.md](references/worker-template.md) before writing a worker,
 and the section of [references/platform-patterns.md](references/platform-patterns.md) for each
-binding you use, **above all before changing an SQL table**.
+binding you use, and always before changing an SQL table.
 
 | Binding | Storage | Plan |
 |---|---|---|

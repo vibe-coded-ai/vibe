@@ -20,7 +20,7 @@ People sign in on each vibe host separately. When `/api` answers the page with 4
 What counts as an API call, the daily limit and outbound connections: [plan terms](plan-terms.md).
 
 - **Storage operations per request:** 500 on Free, 10,000 on paid plans, shared by key-value, files and SQL. A read or SQL statement counts 1 (a batch, one per statement); a write or a deleted key counts 10, and so does each page of a list.
-- **Monthly calls** pay for the same operations in proportion, except that a file write is charged 20, an upload through a link 30, and a key-value write or delete 12 more each time it changes the storage the vibe has reserved. SQL rows read and written are charged too.
+- **Monthly calls** are charged for the same operations: each one counted is about 0.3 of a call on Free and 0.1 on Pro and Pro+, so a write is about 3 or 1. A file write counts as 20 here, an upload through a link 30, and a key-value write or delete 12 more each time it changes the storage the vibe has reserved. SQL rows read and written are charged too.
 - **A build or a publish** counts as about 2,222 monthly calls on Free, 833 on Pro and Pro+. Preview builds also count toward the hourly and daily build caps.
 - **Outbound** `fetch`, WebSocket and `EventSource`: 5 per request on Free, 20 on Pro, 50 on Pro+; each redirect uses one more. Builds refuse raw sockets, `node:module` and an `import()` whose name is not a literal string, in dependencies too.
 - **Time:** a handler must send its first byte within 30 seconds or the platform answers 504; a write it started may still finish. A streamed response is cut off 120 seconds after the request began, an outbound WebSocket at 140. CPU time per request is 50 ms on Free, 200 ms on paid plans. For work after the response, see [worker-template.md](worker-template.md).
@@ -62,9 +62,9 @@ To inspect stored data as the owner, use `read_key_values`: `prefix` lists key n
 returns their values (`production: true` for the published vibe). Don't add an admin
 tool for this: anyone the access settings let in could call it.
 
-### Rules that must hold when two people save at once
+### Rules under concurrent saves
 
-Reading, checking, then saving is unsafe: two calls can both pass the check and the last save wins.
+Reading, checking, then saving is unsafe: two calls can both pass the check, and only the last save is kept.
 On Pro, use one SQL statement (below). For one key-value record (a stock count, a balance in whole
 cents), save with `ifVersion`, which throws if it changed since the read:
 
@@ -80,11 +80,14 @@ for (let i = 0; i < 5; i++) {
 return { success: false, error: 'Busy, try again' };
 ```
 
-`ifVersion: null` saves only a new key. If a reply is lost, the save may have landed: keep the order's id in the
-record and check it first, or a repeat sells twice. `vibe dev` needs CLI 0.14.0.
+`ifVersion: null` saves only a new key. If a reply is lost, the save may have been made: keep the order's id in the
+record and check it first, or a repeat sells twice; refuse an id that comes back with different content. Check
+a name that must be unique inside the same loop, against the record being saved, never before it. `vibe dev`
+supports `ifVersion` from CLI 0.14.0.
 
-**No double booking:** keep all of one item's bookings in one record and use the same loop. The first booking
-finds no record, so `version` is null:
+**No double booking:** keep all of one item's bookings in one record and use the same loop. For
+items lent out, also record the return and refuse one whose end date has passed and is not back. The first
+booking finds no record, so `version` is null:
 
 ```javascript
 const { value, version } = await env.VIBE_STORAGE.getWithMetadata(`bookings:${item}`, 'json');
@@ -95,7 +98,12 @@ await env.VIBE_STORAGE.put(`bookings:${item}`, JSON.stringify(next), { ifVersion
 ```
 
 First check that `from` and `to` are `YYYY-MM-DD` and in order. Moving or cancelling a booking is the same
-save. `ifVersion` covers one record: put everything a rule compares in that record, or use SQL.
+save. `ifVersion` covers one record: put everything a rule compares in that record.
+
+SQL (Pro, Pro+) covers a rule that spans many records and a list that keeps growing: one statement or
+batch checks and saves across records, the database enforces `UNIQUE` and `CHECK`, and a query returns only
+the selected rows (index the columns it filters on to read fewer). On Free, tell the owner when their app
+needs either.
 
 ### CLI only: key-value data on the live vibe
 
@@ -133,8 +141,9 @@ const { results } = await env.VIBE_D1.prepare('SELECT * FROM items ORDER BY crea
   Seed data goes in another folder: a file here also runs on production.
 - CLI versions before 0.14.0 (`vibe --version`) leave these files out of a preview and don't run
   them locally. Update the CLI, or send them with MCP `push_source`.
-- Never edit, rename or remove a file that ran. Fix a mistake with the next number. If no copy
-  is left, get it back from the live build with MCP `get_source` (`migrations: "preview"` or
+- Never edit, rename or remove a file that ran. Fix a mistake, or add a column or index, with the
+  next number: `ALTER TABLE items ADD COLUMN rating INTEGER;`. `ON CONFLICT (name)` needs a
+  UNIQUE column or a `CREATE UNIQUE INDEX`. If no copy of a file that ran is left, get it back from the live build with MCP `get_source` (`migrations: "preview"` or
   `"production"`) or `vibe source --migrations [--production]`. Both name any file the build lacks.
 - If a file that ran on preview must change because it fails on production's rows, empty the preview
   with `reset_preview_database`, edit the file and build again. It deletes every table and row
@@ -148,7 +157,7 @@ const { results } = await env.VIBE_D1.prepare('SELECT * FROM items ORDER BY crea
   the code that stops using it, then the file. Dropping a table also deletes the rows that
   reference it with `ON DELETE CASCADE`.
 
-To add a column to a table the worker created, look first; SQLite has no `ADD COLUMN IF NOT EXISTS`:
+Only where the worker created the table, it adds a column itself. Look first; SQLite has no `ADD COLUMN IF NOT EXISTS`:
 
 ```javascript
 // After the table's CREATE TABLE IF NOT EXISTS
@@ -156,12 +165,11 @@ const { results } = await env.VIBE_D1.prepare("SELECT 1 FROM pragma_table_info('
 if (!results.length) await env.VIBE_D1.prepare('ALTER TABLE items ADD COLUMN rating INTEGER').run();
 ```
 
-**Don't use SQL errors as control flow.** A statement that fails while it runs, such as an insert
-that breaks a UNIQUE rule, is charged about 2,000 monthly calls, as is each statement of a failed
-batch: write `ON CONFLICT`, as above.
+**SQL errors:** a statement that fails while it runs, such as an insert that breaks a UNIQUE rule,
+is charged about 2,000 monthly calls, as is each statement of a failed batch.
+Do not use SQL errors as control flow: use `ON CONFLICT` for uniqueness, and check inputs before the statement.
 
-**A rule that must hold when two people save at once** goes in the one statement that writes, never in a
-SELECT before it. Check the inputs first (`YYYY-MM-DD` dates in order, quantities above zero).
+**A rule under concurrent saves** goes in the one statement that writes, never in a SELECT before it. Check the inputs first (`YYYY-MM-DD` dates in order, quantities above zero).
 `meta.changes` is 0 when the rule refused it:
 
 ```javascript
@@ -265,7 +273,8 @@ async function create_bookmark(url, title, rating, env) { /* ... */ }
 - `@mcp-expose` lists the function as a tool, only in the root worker file. The worker must also
   answer `POST /api/<function name>` ([worker-template.md](worker-template.md)). Put `env` last.
 - `[name]` marks an optional parameter; types are `string`, `number`, `boolean`,
-  `object`, `array` and lists such as `string[]`, whose items are not checked.
+  `object`, `array`, `?string` and the like, and lists such as `string[]`, whose items are not checked. A value
+  of any other type is passed on unchecked.
 - `@mcp-title` (a display name) and `@mcp-hints` are optional, each on its own line. Hints:
   `read-only`; `additive` (only adds) or `destructive` (changes or removes what is there);
   `idempotent` (a repeat changes nothing more); `closed-world` (stays inside the vibe) or
@@ -273,17 +282,17 @@ async function create_bookmark(url, title, rating, env) { /* ... */ }
   user before a `read-only` tool. One bad hint drops them all, and `vibe dev` says why.
 - Annotations don't control access.
 
-## What the platform does not do for you
+## Not provided by the platform
 
 - **The `x-vibe-user-slug` header names the vibe's owner,** never the caller, and MCP calls do not carry it. To
-  record who did something, use [`VIBE_CALLER`](#who-is-calling); a name taken as a parameter is only what the caller said.
-- **It never runs a `scheduled` handler.** Work out what is due or overdue when someone
-  asks, or have an outside service call a webhook (next section).
-- **It does not push changes to an open page.** The person's AI changes the data too: load it again
+  record who did something, use [`VIBE_CALLER`](#who-is-calling); a name taken as a parameter is unverified.
+- **A `scheduled` handler never runs.** Compute what is due or overdue on
+  request, or have an outside service call a webhook (next section).
+- **Changes are not pushed to an open page.** The person's AI changes the data too: load it again
   when the page is shown (`visibilitychange`). Each reload uses monthly calls: if you also use a timer, stop it while
   `document.hidden`.
-- **It has no self-service restore.** The owner can keep a copy with `read_key_values` or `query_sql`;
-  both cut a long answer short and say so.
+- **There is no self-service restore.** The owner can keep a copy with `read_key_values` or `query_sql`;
+  both truncate a long answer and report it.
 
 ## Who is calling
 

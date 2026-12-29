@@ -15,8 +15,7 @@ ZIP_URL="https://vibe-coded.ai/vibe-coded-ai-skill.zip"
 SKILLS_DIR="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
 # Link `vibe` into a bin dir in your home folder: ~/.local/bin when it's on
 # PATH, else ~/bin when it's on PATH, else ~/.local/bin with a PATH note at the
-# end. Never a package manager's prefix (/opt/homebrew/bin, /usr/local/bin):
-# we aren't installed through one, and a stray link there looks like one.
+# end. Never a package manager's prefix (/opt/homebrew/bin, /usr/local/bin).
 on_path() { case ":$PATH:" in *:"$1":*) return 0 ;; esac; return 1; }
 if [ -n "${VIBE_BIN_DIR:-}" ]; then
   BIN_DIR="$VIBE_BIN_DIR"
@@ -48,10 +47,8 @@ unzip -q "$TMP/skill.zip" -d "$TMP/extract"
 [ -f "$TMP/extract/vibe-coded-ai/SKILL.md" ] || { echo "error: unexpected archive layout" >&2; exit 1; }
 
 mkdir -p "$SKILLS_DIR"
-# Backups live OUTSIDE the skills folder: coding agents load every folder in
-# ~/.claude/skills as a skill, so a backup kept there shows up as a second,
-# stale "vibe-coded-ai" skill. Earlier installers did exactly that; sweep any
-# such leftovers out of the load path too.
+# Backups go outside the skills folder: coding agents load every folder in
+# ~/.claude/skills as a skill. Backups found there are moved out.
 BACKUP_DIR="${VIBE_BACKUP_DIR:-$HOME/.vibe-coded/skill-backups}"
 STAMP="$(date +%Y%m%d%H%M%S)"
 for old in "$DEST".bak.*; do
@@ -119,7 +116,7 @@ elif on_path "$BIN_DIR"; then
   fi
 else
   # Print one copy-paste command that adds BIN_DIR to PATH for this shell and
-  # future ones. We never edit shell profiles ourselves.
+  # future ones. The installer does not edit shell profiles.
   case "$BIN_DIR" in
     "$HOME"/*) PATH_DIR="\$HOME${BIN_DIR#"$HOME"}" ;;
     *) PATH_DIR="$BIN_DIR" ;;
@@ -134,12 +131,12 @@ else
     bash)
       if [ "$(uname -s)" = Darwin ]; then RC="~/.bash_profile"; else RC="~/.bashrc"; fi
       PATH_CMD="echo '$EXPORT_LINE' >> $RC && source $RC" ;;
-    fish) PATH_CMD="fish_add_path $BIN_DIR" ;;
+    fish) PATH_CMD="fish_add_path \"$BIN_DIR\"" ;;
     *)    PATH_CMD="" ;;
   esac
   echo "$BIN_DIR is not on your PATH yet."
   if [ -n "$PATH_CMD" ]; then
-    echo "Add it (paste this once):"
+    echo "Run once to add it:"
     echo "  $PATH_CMD"
   elif [ "$SHELL_NAME" = unsafe-path ]; then
     echo "Add $BIN_DIR to PATH in your shell profile, then open a new terminal."

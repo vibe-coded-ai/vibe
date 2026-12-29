@@ -20,7 +20,7 @@ Add components and views under `src/`, and a root `worker.ts` for a backend
 
 `vibe dev` runs the worker but never the Vue page. Add this proxy to
 `vite.config.ts`, run `npm install` once, then `vibe dev` and `npx vite` side by side, and open
-Vite's address:
+Vite's address. `vibe dev` uses port 8787 unless given `--port`:
 
 ```typescript
 export default defineConfig({

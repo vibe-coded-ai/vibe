@@ -102,8 +102,8 @@ export const BLOCKED_RESPONSE_HEADERS = Object.freeze([
 export const BLOCKED_PREFIXES = Object.freeze([
     'cf-access-',    // Cloudflare Access headers
     'x-internal-',   // Internal platform headers
-    'x-vc-',         // Our context headers (we'll inject fresh ones)
-    'cf-',           // Cloudflare internal headers (we selectively allow some via injection)
+    'x-vc-',         // Platform context headers: dropped from the request, then set by the platform
+    'cf-',           // Cloudflare internal headers (the platform sets the allowed ones)
 ]);
 
 const allowed = new Set(ALLOWED_HEADERS);

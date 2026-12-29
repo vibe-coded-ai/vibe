@@ -2,12 +2,11 @@
 /**
  * vibe dev — local dev server for fullstack vibes.
  *
- * Runs the user's worker on the REAL Cloudflare runtime (workerd, via Miniflare)
- * with local D1 + KV + R2, behind the client adapter and
- * an in-process VibeStorage host. Local behaviour is a development convenience;
- * hosted preview remains the authority for RPC errors and enforcement.
+ * Runs the user's worker on the REAL Cloudflare runtime (workerd, via Miniflare) with local
+ * D1 + KV + R2, behind the client adapter and an in-process VibeStorage host. Hosted
+ * preview is the authority for RPC errors and enforcement.
  *
- * Invoked by `bin/vibe dev`. Not meant to be run directly by users.
+ * Invoked by `bin/vibe dev`.
  *
  * Parity sources (keep aligned):
  *   - bindings + main_module + compat date: services/build-runner/src/utils/cf-api.ts
@@ -35,6 +34,7 @@ import { safeR2Key, vibeR2Prefix } from './r2-keys.js';
 import { getContentType } from './static-content-types.mjs';
 import { isRootStaticFileExcluded, normalizeManifestPath } from './static-artifact-paths.js';
 import { OUTBOUND_ALLOWANCE } from './outbound-worker.js';
+import { validateToolArguments } from './tool-arguments.js';
 
 export { extractTools, extractToolsWithWarnings } from './mcp-tools.mjs';
 
@@ -205,8 +205,8 @@ function readWorkerSourcePaths(metafile) {
 
 async function bundleWorker(entry, outFile) {
   // Production uses `bun build --target=browser --format=esm --minify`. Locally
-  // we drop --minify (identical semantics, readable stack traces) and inline a
-  // sourcemap for debugging.
+  // the bundle is not minified, for readable stack traces, and carries an
+  // inline sourcemap.
   if (hasBun()) {
     const metafile = join(dirname(outFile), 'worker-meta.json');
     execFileSync('bun', [
@@ -430,10 +430,14 @@ async function handleMcp(body, tools, callTool) {
   }
   if (method === 'tools/call') {
     const toolName = params && params.name;
-    if (!tools.some((t) => t.name === toolName)) {
+    const tool = tools.find((t) => t.name === toolName);
+    if (!tool) {
       return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${toolName}` } };
     }
-    const result = await callTool(toolName, (params && params.arguments) || {});
+    const args = params.arguments === undefined ? {} : params.arguments;
+    const refusal = validateToolArguments(args, tool.inputSchema);
+    if (refusal) return { jsonrpc: '2.0', id, error: { code: -32602, message: refusal } };
+    const result = await callTool(toolName, args);
     return { jsonrpc: '2.0', id, result: {
       content: [{ type: 'text', text: JSON.stringify(result) }],
     } };
@@ -824,7 +828,7 @@ async function main() {
       if (path === '/mcp' || path === '/mcp/') {
         const body = (await readBody(req)) || Buffer.from('');
         const rpc = await handleMcp(body, tools, async (name, args) => {
-          const r = await dispatch('POST', `http://localhost/api/${name}`,
+          const r = await dispatch('POST', `http://127.0.0.1:${opts.port}/api/${name}`,
             { 'content-type': 'application/json' }, Buffer.from(JSON.stringify(args)), { 'x-mcp-call': 'true' });
           return r.json();
         });
@@ -834,7 +838,7 @@ async function main() {
       }
       if (path.startsWith('/api/')) {
         const body = await readBody(req);
-        const wr = await dispatch(req.method, `http://localhost${req.url}`, req.headers, body);
+        const wr = await dispatch(req.method, `http://127.0.0.1:${opts.port}${req.url}`, req.headers, body);
         await relayWorkerResponse(wr, res);
         return;
       }
@@ -850,7 +854,7 @@ async function main() {
       const bundledIndex = workerSources?.has('index.html');
       if ((path !== '/' || !bundledIndex) && tryStaticFile(path, res, isIgnored, workerSources)) return;
       const body = await readBody(req);
-      const wr = await dispatch(req.method, `http://localhost${req.url}`, req.headers, body);
+      const wr = await dispatch(req.method, `http://127.0.0.1:${opts.port}${req.url}`, req.headers, body);
       if (wr.status !== 404 || bundledIndex) {
         await relayWorkerResponse(wr, res);
         return;
@@ -880,9 +884,9 @@ async function main() {
     await mf.dispose();
     process.exit(1);
   }
-  // We listen on IPv4 only, but "localhost" often resolves to ::1 first. If some
-  // other program already owns this port on IPv6, requests to localhost would
-  // reach it instead of this vibe — refuse rather than start half-reachable.
+  // The server listens on IPv4 only, and "localhost" often resolves to ::1
+  // first. When another program holds this port on IPv6, requests to localhost
+  // would reach it, so the start is refused.
   if (await ipv6PortTaken(opts.port)) {
     console.error(portInUseMessage);
     await mf.dispose();
@@ -965,9 +969,9 @@ function printBanner(manifest, port, tools) {
   console.log(`  Watching worker${existsSync(migrationsDir) ? ' and migrations/' : ''} for changes — Ctrl-C to stop.`);
   if (needsViteBuild(process.cwd())) {
     console.log('');
-    console.log('  UI:      NOT served here — this is a Vite app and vibe dev does not build it,');
-    console.log('           so the page at Local is blank. Test the UI with `npx vite`');
-    console.log('           (proxy /api and /mcp to this port) or on `vibe preview`.');
+    console.log('  UI:      not built. vibe dev does not build Vite apps,');
+    console.log('           so the page at Local may be blank. Test the UI with `npx vite`');
+    console.log('           (proxy /api and /mcp to this port) or with `vibe preview`.');
   }
   console.log('');
 }

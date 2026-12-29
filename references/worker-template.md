@@ -7,6 +7,7 @@ Start from a template: through MCP read
 ## Shape
 
 ```javascript
+// Lets other sites read answers to simple requests; the platform answers preflights itself.
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -41,7 +42,8 @@ export default {
       const match = new URL(request.url).pathname.match(/^\/api\/([a-z][a-z0-9_]*)$/);
       if (match && Object.hasOwn(apiFunctions, match[1]) && request.method === 'POST') {
         let args = {};
-        try { const text = await request.text(); if (text.trim()) args = JSON.parse(text); } catch {}
+        const text = await request.text();
+        try { if (text.trim()) args = JSON.parse(text); } catch { return json({ success: false, error: 'The body is not JSON' }, 400); }
         const result = await apiFunctions[match[1]](args, env);
         return json(result, result.success !== false ? 200 : 400);
       }
@@ -62,8 +64,10 @@ export default {
   `module`, native addons, Express) are not.
 - A tool is a snake_case `async function` with `env` as its last parameter, called as
   `POST /api/<tool_name>`, and has an entry in `apiFunctions`.
-- On MCP `call_tool` and CLI `vibe call`, `@param` types are checked by the platform before the
-  worker runs, but not the items of a list; a wrong type is refused with `Argument 'x' must be ...`. A direct
+- On MCP `call_tool` and CLI `vibe call`, `@param` types string, number, boolean, object and lists
+  are checked by the platform before the worker runs, but not the items of a list; a wrong type is refused with `Argument 'x' must be ...`,
+  and an argument with no `@param` line with `Unknown argument: 'x'`, unless one of the tool's
+  parameter lines cannot be read. A direct
   HTTP request to `/api/<name>` reaches the worker unchecked, so check inputs in the tool.
 - Most other requests that match no static file reach the worker too, so routes like
   `GET /api/items` work (not `/mcp`, `/files/`, its source files or root files such as `package.json`).

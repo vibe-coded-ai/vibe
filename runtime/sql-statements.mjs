@@ -1,6 +1,6 @@
 // Split a SQL script into individual statements, stripping `--` line comments and
-// `/* */` block comments, while respecting string literals. Avoids the newline-
-// collapse footgun where a `--` comment swallows the rest of a seed file.
+// `/* */` block comments, while respecting string literals. Joining the lines
+// instead would let a `--` comment swallow the rest of the file.
 export function splitSqlStatements(sql) {
   const statements = [];
   let cur = '';

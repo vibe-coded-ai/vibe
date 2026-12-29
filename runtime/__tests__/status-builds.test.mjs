@@ -83,7 +83,7 @@ test('vibe status names the production build row and the preview build it promot
   assert.match(result.stdout, /Production: build 1917 \(promoted from preview build 1914\)/);
   assert.match(result.stdout, /Preview:    build 1916/);
   const lines = result.stdout.split('\n');
-  assert.ok(lines.includes('  Preview build 1916 and production build 1914 have different source hashes (3fa91c0b2d44 and 91c0aa17e5b2).'));
+  assert.ok(lines.includes('  Preview and production have different source hashes: preview from build 1916 (3fa91c0b2d44), production from build 1914 (91c0aa17e5b2).'));
   assert.ok(lines.includes('  Your latest upload (hash 7be20d4a9c01) is not built into the preview yet; vibe preview builds this folder.'));
   assert.ok(lines.includes('  1917 succeeded production 2026-10-01T10:03:00Z (deployed preview build 1914; manifest stored)'));
   assert.ok(lines.includes('  1913 succeeded production 2026-09-01T10:00:00Z (deployed preview build 1912; manifest no longer stored)'));
@@ -126,7 +126,7 @@ test('vibe status keeps the plain label when the pointer is itself a production 
   ]);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Production: build 1800\n/);
-  assert.doesNotMatch(result.stdout, /Preview and production|different source hashes|Your latest upload/);
+  assert.doesNotMatch(result.stdout, /Preview and production|Your latest upload/);
 });
 
 test('vibe status compares equal hashes across build ids and omits the comparison before publish', () => {
@@ -143,7 +143,7 @@ test('vibe status compares equal hashes across build ids and omits the compariso
     ]);
     assert.equal(result.status, 0, result.stderr);
     if (published) assert.ok(result.stdout.includes('Preview and production were built from the same source.'));
-    else assert.doesNotMatch(result.stdout, /Preview and production|different source hashes/);
+    else assert.doesNotMatch(result.stdout, /Preview and production/);
     assert.doesNotMatch(result.stdout, /Your latest upload/);
   }
 });

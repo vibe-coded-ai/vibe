@@ -178,7 +178,7 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
     '  emit \'{"success":false,"error":"access denied"}\' 403',
     'elif [[ "$method" = GET && "$url" == *"/tester/demo" && "$VIBE_TEST_SCENARIO" = status500 ]]; then',
     '  emit \'{"success":false,"error":"service unavailable"}\' 500',
-    'elif [[ "$method" = GET && "$url" == *"/builds?limit="* ]]; then',
+    'elif [[ "$method" = GET && ( "$url" == *"/builds?limit="* || "$url" == *"/builds?environment=preview&limit="* ) ]]; then',
     '  if [ "$VIBE_TEST_SCENARIO" = pendingpreflight ]; then',
     '    emit \'{"success":true,"builds":[{"id":43,"status":"building","environment":"preview","createdAt":"2026-09-29T12:00:00Z"}]}\' 200',
     '  elif [ "$VIBE_TEST_SCENARIO" = publishfailed ] || [ "$VIBE_TEST_SCENARIO" = publishrestored ]; then',
@@ -190,11 +190,11 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
     '  fi',
     'elif [[ "$method" = POST && "$url" == */api/v1/vibes ]]; then',
     '  if [ "$VIBE_TEST_SCENARIO" = vibecappro ]; then',
-    '    emit \'{"success":false,"error":"Vibe limit reached (25/25). Pro+ is the highest plan. To make room, delete a vibe you no longer need on the website (vibes are deleted only there): https://vibe-coded.ai/account. Tell your agent: \\"I deleted a vibe on vibe-coded.ai; check my vibe count, then retry.\\"","code":"ENTITLEMENT_EXCEEDED","limitType":"maxVibes","limit":25,"used":25,"plan":"pro","upgradeUrl":"https://vibe-coded.ai/billing"}\' 403',
+    '    emit \'{"success":false,"error":"Vibe limit reached (25/25). Pro+ is the highest plan. To add a vibe, delete one you no longer need on the website (vibes are deleted only there): https://vibe-coded.ai/account. Tell your agent: \\"I deleted a vibe on vibe-coded.ai; check my vibe count, then retry.\\"","code":"ENTITLEMENT_EXCEEDED","limitType":"maxVibes","limit":25,"used":25,"plan":"pro","upgradeUrl":"https://vibe-coded.ai/billing"}\' 403',
     '  elif [ "$VIBE_TEST_SCENARIO" = vibecapbyov ]; then',
-    '    emit \'{"success":false,"error":"Vibe limit reached (10/10). To make room, upgrade: Pro+ ($20/mo) supports up to 25 vibes, at https://vibe-coded.ai/billing. Or delete a vibe you no longer need on the website (vibes are deleted only there): https://vibe-coded.ai/account. Tell your agent: \\"I upgraded my plan or deleted a vibe on vibe-coded.ai; check my vibe count, then retry.\\"","code":"ENTITLEMENT_EXCEEDED","limitType":"maxVibes","limit":10,"used":10,"plan":"byov","upgradeUrl":"https://vibe-coded.ai/billing"}\' 403',
+    '    emit \'{"success":false,"error":"Vibe limit reached (10/10). To add a vibe, upgrade: Pro+ ($20/mo) supports up to 25 vibes, at https://vibe-coded.ai/billing. Or delete a vibe you no longer need on the website (vibes are deleted only there): https://vibe-coded.ai/account. Tell your agent: \\"I upgraded my plan or deleted a vibe on vibe-coded.ai; check my vibe count, then retry.\\"","code":"ENTITLEMENT_EXCEEDED","limitType":"maxVibes","limit":10,"used":10,"plan":"byov","upgradeUrl":"https://vibe-coded.ai/billing"}\' 403',
     '  elif [ "$VIBE_TEST_SCENARIO" = vibecap ]; then',
-    '    emit \'{"success":false,"error":"Vibe limit reached (5/5). To make room, upgrade: Pro ($9/mo) supports up to 10 vibes; Pro+ ($20/mo) supports up to 25 vibes, at https://vibe-coded.ai/billing. Or delete a vibe you no longer need on the website (vibes are deleted only there): https://vibe-coded.ai/account. Tell your agent: \\"I upgraded my plan or deleted a vibe on vibe-coded.ai; check my vibe count, then retry.\\"","code":"ENTITLEMENT_EXCEEDED","limitType":"maxVibes","limit":5,"used":5,"plan":"free","upgradeUrl":"https://vibe-coded.ai/billing"}\' 403',
+    '    emit \'{"success":false,"error":"Vibe limit reached (5/5). To add a vibe, upgrade: Pro ($9/mo) supports up to 10 vibes; Pro+ ($20/mo) supports up to 25 vibes, at https://vibe-coded.ai/billing. Or delete a vibe you no longer need on the website (vibes are deleted only there): https://vibe-coded.ai/account. Tell your agent: \\"I upgraded my plan or deleted a vibe on vibe-coded.ai; check my vibe count, then retry.\\"","code":"ENTITLEMENT_EXCEEDED","limitType":"maxVibes","limit":5,"used":5,"plan":"free","upgradeUrl":"https://vibe-coded.ai/billing"}\' 403',
     '  else',
     '    printf \'%s\\n\' \'{"success":true,"vibe":{"id":1}}\'',
     '  fi',
@@ -365,7 +365,7 @@ function setupDevRuntime(depsDir = 'skill') {
   }));
   writeFileSync(join(project, 'worker.js'), 'export default { fetch() { return new Response("ok"); } };');
 
-  for (const file of ['dev-server.mjs', 'mcp-tools.mjs', 'sql-statements.mjs', 'dispatch-header-policy.mjs', 'static-content-types.mjs', 'static-artifact-paths.js', 'client-adapter.js', 'd1-migrations.js', 'dev-storage.js', 'r2-keys.js', 'content-type.js', 'outbound-worker.js', 'local-outbound.mjs', 'local-outbound-service.mjs', 'local-storage-host.mjs']) {
+  for (const file of ['dev-server.mjs', 'mcp-tools.mjs', 'sql-statements.mjs', 'dispatch-header-policy.mjs', 'static-content-types.mjs', 'static-artifact-paths.js', 'tool-arguments.js', 'client-adapter.js', 'd1-migrations.js', 'dev-storage.js', 'r2-keys.js', 'content-type.js', 'outbound-worker.js', 'local-outbound.mjs', 'local-outbound-service.mjs', 'local-storage-host.mjs']) {
     copyFileSync(join(RUNTIME_DIR, file), join(runtimeDir, file));
   }
   // esbuild stub: without bun on PATH the dev server bundles via esbuild; the stub
@@ -1689,7 +1689,7 @@ test('vibe publish leaves a failed build to the platform: relays its 409, and pu
   const restored = runCli('publish', [], 'publishrestored');
   assert.equal(restored.status, 0);
   assert.match(restored.calls, /^POST\t[^\n]*\/publish\t/m);
-  assert.match(restored.stdout, /Published!|may not be live yet/);
+  assert.match(restored.stdout, /Published\.|may not be live yet/);
 });
 
 test('vibe status prints API errors and exits non-zero', () => {
@@ -1858,7 +1858,7 @@ test('vibe preview prints build-limit guidance once and exits non-zero', () => {
   const result = runPreview([], 'buildlimit');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Free allows 10 builds an hour\. Your next build is available in 14 minutes \(at 14:32 UTC\)\./);
-  assert.match(result.stderr, /Keep iterating with `vibe dev`, which has no build limit\./);
+  assert.match(result.stderr, /`vibe dev` has no build limit\./);
   assert.match(result.stderr, /Don't retry before 14:32 UTC\./);
   assert.doesNotMatch(result.stderr, /Upload failed:/);
   assert.equal((result.calls.match(/^POST\thttps:\/\/stub\.invalid\/api\/v1\/vibes\/tester\/demo\/source\t/gm) || []).length, 1);
@@ -1964,7 +1964,7 @@ test('vibe connect fails loudly when Claude Code cannot reach the vibe', () => {
   const r = runCli('connect', [], 'unreachable');
   assert.equal(r.status, 1);
   assert.match(r.stderr, /Check failed: ✘ Failed to connect HTTP 404/);
-  assert.match(r.stderr, /Is the vibe published\?/);
+  assert.match(r.stderr, /If the vibe is not published, run vibe publish in its project folder/);
 });
 
 test('needsViteBuild spots Vite apps that vibe dev cannot render', () => {
@@ -2313,7 +2313,14 @@ for (const template of ['site', 'tools', 'tools-sql', 'vue']) {
         observed.push(await outcome(await call('/api/delete_note', 'POST', { id })));
         observed.push(await outcome(await call('/api/list_notes', 'POST', { tag: 'parity' })));
         const rpc = await call('/mcp', 'POST', { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'list_notes', arguments: {} } });
+        assert.equal(rpc.status, 200);
+        const answer = await rpc.clone().json();
+        assert.equal(answer.error, undefined, JSON.stringify(answer));
+        assert.equal(JSON.parse(answer.result.content[0].text).success, true, JSON.stringify(answer));
         observed.push(await outcome(rpc));
+        const refused = await (await call('/mcp', 'POST', { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'list_notes', arguments: { extra: 1 } } })).json();
+        assert.equal(refused.error.code, -32602);
+        assert.match(refused.error.message, /^Unknown argument: 'extra'\. This tool accepts: /);
       }
       outputs.push(observed);
       await server.stop();

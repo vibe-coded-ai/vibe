@@ -15,6 +15,56 @@ function mapType(jsDocType) {
   return typeMap[jsDocType.toLowerCase()] || 'string';
 }
 
+/** The JSDoc types that give a parameter a JSON type; a value of any other type is not checked. */
+const READABLE_TYPE = /^(?:\??(?:string|number|boolean)|(?:string|number|boolean)\s*\|\s*null|object|array|\w+\[\]|Array<\s*\w+\s*>)$/i;
+
+/**
+ * The parameters a comment's @param tags declare, in order, and whether every
+ * tag could be read. A type runs to its closing brace, at most 1,000 characters
+ * away, and a tag on the rest of a read line is part of its text. A line for a
+ * field of a parameter (`item.kind`) is not a parameter. A line that
+ * starts with `@arg`, `@argument` or a @param without a type, a field whose
+ * parameter has no line of its own, a name joined to more (`user-id`) and the
+ * name `__proto__` count as tags not read; an untyped mention
+ * inside other text does not, except in a comment of one line, where a tag can
+ * stand anywhere.
+ */
+function paramTags(doc) {
+  const tag = /@param\b\s*/g;
+  const field = /\s+(?:\[[ \t]*)?(\w+)(?:\.|\[\]\.)[^\s.]/y;
+  const nameAndText = /\s+(?:\[[ \t]*(\w+)[ \t]*(?:=[^\]\n]{0,200})?\]|(\w+)(?![\w$]|[^\s\x00-\x7f])(-(?=\w))?)[ \t]*-?[ \t]*(.*)/y;
+  const params = [];
+  const parents = new Set();
+  let complete = !(doc.includes('\n') ? /^[ \t]*(?:\/?\*+[ \t]*)?@(?:arg(?:ument)?\b|param\b(?!\s*\{))/m : /@(?:arg(?:ument)?\b|param\b(?!\s*\{))/).test(doc);
+  while (tag.exec(doc) !== null) {
+    if (doc[tag.lastIndex] !== '{') continue;
+    const start = tag.lastIndex + 1;
+    const limit = Math.min(doc.length, start + 1_000);
+    let end = start;
+    for (let depth = 1; end < limit; end++) {
+      if (doc[end] === '{') depth++;
+      else if (doc[end] === '}' && --depth === 0) break;
+    }
+    field.lastIndex = nameAndText.lastIndex = end + 1;
+    const parent = end < limit ? field.exec(doc)?.[1] : undefined;
+    if (parent) {
+      parents.add(parent);
+      continue;
+    }
+    const match = end < limit ? nameAndText.exec(doc) : null;
+    const name = match?.[1] ?? match?.[2];
+    if (!match || name === '__proto__') {
+      complete = false;
+      continue;
+    }
+    if (match[3]) complete = false;
+    tag.lastIndex = nameAndText.lastIndex;
+    params.push({ type: doc.slice(start, end).trim(), name, optional: match[1] !== undefined, description: match[4].trim() || name });
+  }
+  for (const { name } of params) parents.delete(name);
+  return { params, complete: complete && parents.size === 0 };
+}
+
 // The words @mcp-hints takes, each with the MCP tool annotation it sets.
 const HINTS = new Map([
   ['read-only', ['readOnlyHint', true]],
@@ -181,18 +231,24 @@ export function extractToolsWithWarnings(workerSource) {
 
     const properties = {};
     const required = [];
-    const paramRe = /@param\s+\{(\??\w+(?:\[\]|<\s*\w+\s*>)?(?:\s*\|\s*null)?)\}\s+(\[?\w+\]?)\s*-?\s*(.*)/g;
-    let paramMatch;
 
-    while ((paramMatch = paramRe.exec(doc)) !== null) {
-      const [, jsType, rawName, paramDesc] = paramMatch;
-      const isOptional = rawName.startsWith('[') && rawName.endsWith(']');
-      const paramName = isOptional ? rawName.slice(1, -1) : rawName;
+    const { params, complete } = paramTags(doc);
+    for (const { type: jsType, name: paramName, optional: isOptional, description: paramDesc } of params) {
       if (paramName === 'env') continue;
+
+      if (!READABLE_TYPE.test(jsType)) {
+        properties[paramName] = { description: paramDesc };
+        warnings.push({
+          tool: name,
+          issue: `Parameter '${paramName}' has a type the platform does not read, so its value is passed on unchecked. Types: string, number, boolean, object, array, lists such as string[], and nullable ones such as ?string`,
+          severity: 'warning',
+        });
+        continue;
+      }
 
       properties[paramName] = {
         type: mapType(jsType),
-        description: paramDesc.trim() || paramName,
+        description: paramDesc,
       };
       const arrayMatch = jsType.match(/^(?:(\w+)\[\]|Array<\s*(\w+)\s*>)$/i);
       if (arrayMatch) {
@@ -205,7 +261,7 @@ export function extractToolsWithWarnings(workerSource) {
       if (!isOptional && !defaulted.has(paramName)) required.push(paramName);
     }
 
-    const inputSchema = { type: 'object', properties };
+    const inputSchema = { type: 'object', properties, ...(complete && { additionalProperties: false }) };
     if (required.length > 0) inputSchema.required = required;
     const tool = {
       name,

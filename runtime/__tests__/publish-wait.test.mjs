@@ -48,7 +48,7 @@ function runPublish(responses) {
       'cat >/dev/null',
       'url=""',
       'for a in "$@"; do case "$a" in https://*) url="$a";; esac; done',
-      // The live-site check after publish: just the status code.
+      // The live-site check after publish: the status code alone.
       'if [[ "$url" == *"alice--notes.vibe-coded.app"* ]]; then printf 200; exit 0; fi',
       `for m in "${stubs}"/*.match; do`,
       '  if [[ "$url" == *"$(cat "$m")"* ]]; then',
@@ -79,7 +79,7 @@ test('a slow promotion keeps waiting and ends in Published!', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stderr, /failed/i);
   assert.match(result.stdout, /Promotion 2035 is taking longer than 25 seconds; still waiting/);
-  assert.match(result.stdout, /Published!/);
+  assert.match(result.stdout, /Published\./);
 });
 
 test('a promotion the platform reports failed says failed', () => {
@@ -90,7 +90,7 @@ test('a promotion the platform reports failed says failed', () => {
   ]);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Publish failed: production promotion 2035 failed: Not deployed: bundle too large/);
-  assert.doesNotMatch(result.stdout, /Published!/);
+  assert.doesNotMatch(result.stdout, /Published\./);
 });
 
 test('a failed promotion whose message names the next command is not told to publish again', () => {
