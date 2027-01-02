@@ -21,8 +21,11 @@ const READABLE_TYPE = /^(?:\??(?:string|number|boolean)|(?:string|number|boolean
 /**
  * The parameters a comment's @param tags declare, in order, and whether every
  * tag could be read. A type runs to its closing brace, at most 1,000 characters
- * away, and a tag on the rest of a read line is part of its text. A line for a
- * field of a parameter (`item.kind`) is not a parameter. A line that
+ * away, and a tag on the rest of a read line is part of its text, except on a
+ * line for a field, whose text ends at the next tag with a type. A line for a
+ * field of a parameter (`item.kind`, `items[].kind`) is not a parameter: `fields`
+ * holds its schema under the text before its dot, unless it is for a deeper field
+ * (`item.kind.code`), is joined to more or is named `__proto__`. A line that
  * starts with `@arg`, `@argument` or a @param without a type, a field whose
  * parameter has no line of its own, a name joined to more (`user-id`) and the
  * name `__proto__` count as tags not read; an untyped mention
@@ -32,9 +35,11 @@ const READABLE_TYPE = /^(?:\??(?:string|number|boolean)|(?:string|number|boolean
 function paramTags(doc) {
   const tag = /@param\b\s*/g;
   const field = /\s+(?:\[[ \t]*)?(\w+)(?:\.|\[\]\.)[^\s.]/y;
+  const fieldAndText = /\s+(?:\[[ \t]*(\w+(?:\[\])?)\.(?!__proto__\b)(\w+)[ \t]*(?:=[^\]\n]{0,200})?\]|(\w+(?:\[\])?)\.(?!__proto__\b)(\w+)(?![\w$[]|\.\S|-\w|[^\s\x00-\x7f]))[ \t]*-?[ \t]*(.*?)(?=@param\b\s*\{|$)/my;
   const nameAndText = /\s+(?:\[[ \t]*(\w+)[ \t]*(?:=[^\]\n]{0,200})?\]|(\w+)(?![\w$]|[^\s\x00-\x7f])(-(?=\w))?)[ \t]*-?[ \t]*(.*)/y;
   const params = [];
   const parents = new Set();
+  const fields = new Map();
   let complete = !(doc.includes('\n') ? /^[ \t]*(?:\/?\*+[ \t]*)?@(?:arg(?:ument)?\b|param\b(?!\s*\{))/m : /@(?:arg(?:ument)?\b|param\b(?!\s*\{))/).test(doc);
   while (tag.exec(doc) !== null) {
     if (doc[tag.lastIndex] !== '{') continue;
@@ -45,10 +50,17 @@ function paramTags(doc) {
       if (doc[end] === '{') depth++;
       else if (doc[end] === '}' && --depth === 0) break;
     }
-    field.lastIndex = nameAndText.lastIndex = end + 1;
+    field.lastIndex = fieldAndText.lastIndex = nameAndText.lastIndex = end + 1;
     const parent = end < limit ? field.exec(doc)?.[1] : undefined;
     if (parent) {
       parents.add(parent);
+      const line = fieldAndText.exec(doc);
+      if (line) {
+        const of = line[1] ?? line[3];
+        const name = line[2] ?? line[4];
+        if (!fields.has(of)) fields.set(of, {});
+        fields.get(of)[name] = valueSchema(doc.slice(start, end).trim(), line[5].trim() || name);
+      }
       continue;
     }
     const match = end < limit ? nameAndText.exec(doc) : null;
@@ -62,7 +74,21 @@ function paramTags(doc) {
     params.push({ type: doc.slice(start, end).trim(), name, optional: match[1] !== undefined, description: match[4].trim() || name });
   }
   for (const { name } of params) parents.delete(name);
-  return { params, complete: complete && parents.size === 0 };
+  return { params, fields, complete: complete && parents.size === 0 };
+}
+
+/** The schema of a parameter or of a field: a description alone when its type is not one of the readable forms. */
+function valueSchema(type, description) {
+  if (!READABLE_TYPE.test(type)) return { description };
+  const schema = { type: mapType(type), description };
+  const arrayMatch = type.match(/^(?:(\w+)\[\]|Array<\s*(\w+)\s*>)$/i);
+  if (arrayMatch) {
+    const elementType = arrayMatch[1] || arrayMatch[2];
+    schema.items = /^(string|number|boolean|object)$/i.test(elementType)
+      ? { type: mapType(elementType) }
+      : {};
+  }
+  return schema;
 }
 
 // The words @mcp-hints takes, each with the MCP tool annotation it sets.
@@ -230,14 +256,14 @@ export function extractToolsWithWarnings(workerSource) {
     }
 
     const properties = {};
-    const required = [];
+    const required = new Set();
 
-    const { params, complete } = paramTags(doc);
+    const { params, fields, complete } = paramTags(doc);
     for (const { type: jsType, name: paramName, optional: isOptional, description: paramDesc } of params) {
       if (paramName === 'env') continue;
 
-      if (!READABLE_TYPE.test(jsType)) {
-        properties[paramName] = { description: paramDesc };
+      const schema = properties[paramName] = valueSchema(jsType, paramDesc);
+      if (schema.type === undefined) {
         warnings.push({
           tool: name,
           issue: `Parameter '${paramName}' has a type the platform does not read, so its value is passed on unchecked. Types: string, number, boolean, object, array, lists such as string[], and nullable ones such as ?string`,
@@ -246,23 +272,18 @@ export function extractToolsWithWarnings(workerSource) {
         continue;
       }
 
-      properties[paramName] = {
-        type: mapType(jsType),
-        description: paramDesc,
-      };
-      const arrayMatch = jsType.match(/^(?:(\w+)\[\]|Array<\s*(\w+)\s*>)$/i);
-      if (arrayMatch) {
-        const elementType = arrayMatch[1] || arrayMatch[2];
-        properties[paramName].items = /^(string|number|boolean|object)$/i.test(elementType)
-          ? { type: mapType(elementType) }
-          : {};
+      const isList = schema.type === 'array';
+      const fieldSchemas = fields.get(isList ? `${paramName}[]` : paramName);
+      if (fieldSchemas) {
+        const described = isList ? (schema.items ??= { type: 'object' }) : schema;
+        if (described.type === 'object') described.properties = fieldSchemas;
       }
 
-      if (!isOptional && !defaulted.has(paramName)) required.push(paramName);
+      if (!isOptional && !defaulted.has(paramName)) required.add(paramName);
     }
 
     const inputSchema = { type: 'object', properties, ...(complete && { additionalProperties: false }) };
-    if (required.length > 0) inputSchema.required = required;
+    if (required.size > 0) inputSchema.required = [...required];
     const tool = {
       name,
       ...(title && { title }),

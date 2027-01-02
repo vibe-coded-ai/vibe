@@ -1,6 +1,6 @@
 ---
 name: vibe-coded-ai
-version: 0.15.0
+version: 0.16.0
 description: Build, host, and connect vibes on vibe-coded.ai from your coding agent — data stores your AI reads and writes through MCP tools, or static and Vue web apps. Covers the whole lifecycle — scaffold, run locally, preview, publish, connect an AI client — plus settings, access, and secrets.
 allowed-tools:
   - Bash
@@ -13,7 +13,7 @@ allowed-tools:
   - AskUserQuestion
 arguments:
   - name: action
-    description: "Action: login, init, templates, dev, preview, publish, status, fetch, call, connect, urls, logs, settings, access, secrets, files, delete (deploy is alias for preview)"
+    description: "Action: login, init, templates, dev, preview, publish, status, fetch, call, connect, urls, logs, settings, access, secrets, files, schedule, delete (deploy is alias for preview)"
     required: false
   - name: slug
     description: "Vibe slug (used with most actions)"
@@ -49,12 +49,12 @@ what is left of it.
    `dev` with a worker refuse without it. Run `vibe login --start` and give the user the link and code it
    prints. They type the code in the browser and approve; then run `vibe login --finish`.
 1. **Scaffold** in an empty folder; rename the template's note record and fields to fit.
-2. **Run locally:** `vibe dev`, then call every tool with curl (`POST /api/<tool>`). It has no
-   access checks and no signed file links: check those on preview. A Vue page needs `npx vite`
+2. **Run locally:** `vibe dev`, then call every tool with curl (`POST /api/<tool>`). It lets
+   everyone in and has no signed file links: check those on preview. A Vue page needs `npx vite`
    beside it ([how](references/vue-template.md#page-and-worker-together)). With no worker, open
    `index.html` or use the project's own dev server.
 3. **Preview:** `vibe preview` uploads, builds and deploys. Check the reported tool count, and
-   pages with `vibe fetch /`. Batch your edits: every build uses monthly calls.
+   pages with `vibe fetch /`. Batch your edits: builds are limited each month.
 4. **Verify (required).** Fetch each page and route. With tools, `vibe call` calls
    one as the owner, on preview unless you add `--production`. If they write, create a record,
    find its id in the list, and delete it (here the template's tools; use your own names):
@@ -63,7 +63,7 @@ what is left of it.
    echo "$RECORD"; vibe call list_notes
    vibe call delete_note "$RECORD"
    ```
-5. **Publish only when the user asks:** `vibe publish`. The account needs a verified email. It copies no data: preview and
+5. **Publish only when the user asks:** `vibe publish`. Like a preview, it needs a verified email. It copies no data: preview and
    production are separate, and preview starts empty. Emails and webhooks sent from preview
    are real: send only when `env.VIBE_ENV === 'production'`.
 6. **Connect the user's AI** to the published vibe, if it has tools. Claude Code: run `vibe connect` yourself
@@ -81,6 +81,7 @@ what is left of it.
   example values. `[limit]` marks an optional parameter; `{?number}` means nullable, not optional.
 - **Return what the next step needs:** writes return the saved record with its `id`, lists
   return newest first, errors are a sentence the AI can act on.
+  An error that sends the person to a page names the page in words: links are removed from tool errors.
 - **Concurrent saves:** a check followed by a save is not atomic. For rules such as no double
   booking or stock never below zero, use the
   [safe order](references/platform-patterns.md#rules-under-concurrent-saves).
@@ -163,6 +164,8 @@ binding you use, and always before changing an SQL table.
   [limited per request](references/platform-patterns.md#limits-and-what-uses-monthly-calls) and
   use monthly calls. Read many keys with one `get([k1, k2, ...])`, never one `get` per key, and
   split large jobs across requests.
+- To run a tool on a timer (Pro or Pro+), read
+  [Scheduled jobs](references/platform-patterns.md#scheduled-jobs), then use `vibe schedule add`.
 - A handler must send its first byte within 30 seconds or the platform answers 504. A write it
   started may still finish, so check before retrying.
 - Put files and images in file storage, not base64 in key-value.
@@ -182,6 +185,8 @@ approve a change to access or visibility, or delete vibes.
 
 - `vibe logs [build-id]`: build logs. `vibe logs --live [--production]`: what the vibe prints (Pro).
 - `vibe fetch <path> [--headers]`: a page or file as the owner.
+- `vibe test-link [path]`: a one-time link that signs your browser tool in to the preview as the owner, to press a private page's buttons.
+- `--as maria --role viewer` on `call`, `fetch` and `test-link`: try the preview as a made-up person (admin, writer, viewer or uninvited).
 - `vibe sql "<statement>"`: query its database; `--write` for INSERT, UPDATE, DELETE or REPLACE.
 - `vibe kv ls [<prefix>]`, `vibe kv get <key>`, `vibe files ls|upload|download|rm|url`: stored data.
 - `vibe source [path]`: the latest uploaded source, which production may not have yet. `vibe init --adopt <slug>`: link this folder to a

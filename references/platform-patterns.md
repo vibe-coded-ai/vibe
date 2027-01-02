@@ -8,6 +8,14 @@ Visibility (private, unlisted, public) and interaction policy (public, public_re
 Ask with MCP `set_settings`, or with `change_access` to share the vibe, then give the owner the link.
 The CLI asks with `vibe settings` and `vibe access` and prints the same kind of link. An older CLI cannot ask: it prints a dashboard link.
 Check private vibes as the owner with `vibe call` (MCP: `call_tool`) or `vibe fetch` (MCP: `fetch_page`).
+To press a page's buttons, open the link `vibe test-link /path` prints (CLI 0.16.0 or later; MCP: `test_link`) in a browser of your own, not the owner's: it works
+once, within 5 minutes, and its button signs that browser in to this preview as the owner for up to an hour, never to the
+published vibe or the account. Don't print the link in a log or send it on. Preview uses the vibe's real secrets and
+monthly calls.
+To see what another person can do, add `--as maria --role viewer` to `vibe call`, `vibe fetch` or `vibe test-link` (CLI 0.16.0 or later; MCP:
+`as` on `call_tool`, `fetch_page` and `test_link`): a made-up signed-in person, on preview only, with the role `admin`, `writer`, `viewer`
+or `uninvited`, a signed-in stranger. Their `VIBE_CALLER` id starts with `test_` and stays the same for that name. This
+does not test invitations, sign-in or email.
 MCP clients use read_key_values for key-value data, query_sql and execute_sql for SQL data and worker tools for files; they do not need a CLI.
 
 A vibe's page calls its own /api same-origin; the platform answers CORS preflights before the worker and allows only its own hosts and localhost. From a page on any other origin, a fetch that needs a preflight is refused; a simple GET or POST, a form included, arrives without the visitor's session (a top-level GET link or form keeps it), so it is treated as an anonymous caller and gets what the vibe's policy gives one, a refusal included. The page's script reads the answer only if the response's CORS headers allow that origin. Server-to-server calls are unaffected.
@@ -20,12 +28,14 @@ People sign in on each vibe host separately. When `/api` answers the page with 4
 What counts as an API call, the daily limit and outbound connections: [plan terms](plan-terms.md).
 
 - **Storage operations per request:** 500 on Free, 10,000 on paid plans, shared by key-value, files and SQL. A read or SQL statement counts 1 (a batch, one per statement); a write or a deleted key counts 10, and so does each page of a list.
-- **Monthly calls** are charged for the same operations: each one counted is about 0.3 of a call on Free and 0.1 on Pro and Pro+, so a write is about 3 or 1. A file write counts as 20 here, an upload through a link 30, and a key-value write or delete 12 more each time it changes the storage the vibe has reserved. SQL rows read and written are charged too.
-- **A build or a publish** counts as about 2,222 monthly calls on Free, 833 on Pro and Pro+. Preview builds also count toward the hourly and daily build caps.
+- **Monthly calls** are charged for the same operations: each one counted is about 0.05 of a call, and the first of a group made together adds about 0.5 on Free and 0.25 on Pro and Pro+, so a write alone is about 1.1 calls on Free and 0.7 on Pro and Pro+. A file write counts as 20 here (alone, about 1.7 calls on Free and 1.1 on Pro and Pro+), an upload through a link 30, and a key-value write or delete 12 more each time it changes the storage the vibe has reserved, about once per 64 KB. SQL rows read and written are charged too.
+- **Builds** have a monthly number of their own and use no calls, except for database migrations that run with them: [plan-terms.md](plan-terms.md). Preview builds also count toward the hourly and daily build caps.
 - **Outbound** `fetch`, WebSocket and `EventSource`: 5 per request on Free, 20 on Pro, 50 on Pro+; each redirect uses one more. Builds refuse raw sockets, `node:module` and an `import()` whose name is not a literal string, in dependencies too.
 - **Time:** a handler must send its first byte within 30 seconds or the platform answers 504; a write it started may still finish. A streamed response is cut off 120 seconds after the request began, an outbound WebSocket at 140. CPU time per request is 50 ms on Free, 200 ms on paid plans. For work after the response, see [worker-template.md](worker-template.md).
 - **Caching saves no calls:** no shared cache keeps a worker's responses, and key-value ignores `cacheTtl`. Files the build serves use no calls.
 - **Inbound WebSockets** are refused; poll an `/api` route instead.
+- **Build network:** a build can only download packages from npm and JSR, while they install. Git dependencies, private registries, and fonts or data fetched during the build are refused: put those files in the project. Install scripts and `.pnpmfile.cjs` do not run: generate what they made in the `build` script.
+- **A site built on your machine:** the vibe's source must hold no `package.json` or `vibe.json`, so the platform runs no build. From the connector, `push_source` the built files under `dist/` and delete those two. From the CLI, which never uploads `dist/`, copy its contents (and `worker.js`, if there is one) to an empty folder, then run `vibe init <slug> --adopt` and `vibe preview --prune` there. Without `package.json`, a page of a client-side router opens only from the home page.
 - **Source:** at most 10,000 files, 10 MB each, 50 MB together on Free and 500 MB on paid plans. `push_source` takes at most 1,000 paths at a time and keeps the files it does not name. One build serves at most 5,000 files and 500 MiB.
 
 `usage` shows monthly calls and storage for the account, preview and production together, and what is paused; `vibe status --plan` shows calls and, for up to ten vibes, each one's storage, not the account total. At the plan's storage limit writes are refused, while reads and deletes work. Past twice the limit (or, for storage the plan does not include, past the lowest paid limit) requests to the worker get a 429 and tool calls an error until space is freed (most `execute_sql` DELETEs still run; SQL space is measured hourly) or the plan is upgraded.
@@ -166,7 +176,7 @@ if (!results.length) await env.VIBE_D1.prepare('ALTER TABLE items ADD COLUMN rat
 ```
 
 **SQL errors:** a statement that fails while it runs, such as an insert that breaks a UNIQUE rule,
-is charged about 2,000 monthly calls, as is each statement of a failed batch.
+is charged about 900 monthly calls on Pro and 800 on Pro+, as is each statement of a failed batch.
 Do not use SQL errors as control flow: use `ON CONFLICT` for uniqueness, and check inputs before the statement.
 
 **A rule under concurrent saves** goes in the one statement that writes, never in a SELECT before it. Check the inputs first (`YYYY-MM-DD` dates in order, quantities above zero).
@@ -275,6 +285,8 @@ async function create_bookmark(url, title, rating, env) { /* ... */ }
 - `[name]` marks an optional parameter; types are `string`, `number`, `boolean`,
   `object`, `array`, `?string` and the like, and lists such as `string[]`, whose items are not checked. A value
   of any other type is passed on unchecked.
+- `@param {string} lines[].item - Item name` describes a field of an `object[]` parameter `lines` to the AI, and
+  `place.name` one of an `object` parameter `place`, one level deep; the platform does not check fields.
 - `@mcp-title` (a display name) and `@mcp-hints` are optional, each on its own line. Hints:
   `read-only`; `additive` (only adds) or `destructive` (changes or removes what is there);
   `idempotent` (a repeat changes nothing more); `closed-world` (stays inside the vibe) or
@@ -286,8 +298,8 @@ async function create_bookmark(url, title, rating, env) { /* ... */ }
 
 - **The `x-vibe-user-slug` header names the vibe's owner,** never the caller, and MCP calls do not carry it. To
   record who did something, use [`VIBE_CALLER`](#who-is-calling); a name taken as a parameter is unverified.
-- **A `scheduled` handler never runs.** Compute what is due or overdue on
-  request, or have an outside service call a webhook (next section).
+- **A `scheduled` handler never runs.** Use a [scheduled job](#scheduled-jobs), compute what is due or overdue on
+  request, or have an outside service call a [webhook](#endpoints-for-machines-webhooks-cron).
 - **Changes are not pushed to an open page.** The person's AI changes the data too: load it again
   when the page is shown (`visibilitychange`). Each reload uses monthly calls: if you also use a timer, stop it while
   `document.hidden`.
@@ -296,15 +308,72 @@ async function create_bookmark(url, title, rating, env) { /* ... */ }
 
 ## Who is calling
 
-`await env.VIBE_CALLER.get()` returns `{ id, role }` for a signed-in person, on a page, `/api` or MCP, and
+`await env.VIBE_CALLER.get()` returns `{ id, role, via }` for a signed-in person, on a page, `/api` or MCP, and
 `null` when no one is signed in; call it inside the handler, on that request's `env`, and keep no answer for
 another request. `id` is the same each time that person returns, on preview and production,
 and different in every other vibe; it is never their name or email, so ask for a name if you show one. `role` is
 `owner`, `admin`, `writer`, `viewer`, or `null` for someone not invited. Store `id` beside what a person saves
 and compare it on the server; never accept an id as a parameter. It throws when the platform can't check
 who is calling: let the request fail, and don't treat that as signed out. Each call counts as one storage read.
-A person must be able to write for the vibe to save anything for them. Locally you are a made-up owner;
-`vibe dev --as maria` is someone else, and `--as anonymous` no one.
+A person must be able to write for the vibe to save anything for them.
+
+`via` names the route a signed-in request took, not the program that sent it:
+
+- `mcp`: the vibe's `/mcp`, so `vibe call` too, and the account connector's `call_tool` and `fetch_page`.
+- `browser`: a page or `/api`, signed in by the vibe's session cookie.
+- `cli`: a page or `/api`, signed in by a token in the `Authorization` header, as `vibe fetch` does.
+
+The answer may gain fields: read the ones you need, and don't compare or store the whole object.
+`browser` does not prove that a person acted: an AI can control a signed-in
+browser. Do not make `via` the only protection for money, legal consent or safety.
+
+### CLI only: callers in `vibe dev`
+
+Locally you are a made-up owner; `vibe dev --as maria` is someone else, `--as maria --role viewer` that person
+with a role (`admin`, `writer` or `viewer`), and `--as anonymous` no one. Local storage refuses a viewer's writes
+and secret reads and lets everyone else write; what your plan leaves out is refused for all. `vibe dev` refuses
+no one for not being invited: check that on preview with `vibe call <tool> --as maria --role uninvited` (CLI 0.16.0 or later). For a signed-in caller, `via` is `mcp` for MCP requests and `browser` for all others.
+
+### An action that needs a person's approval
+
+1. A tool saves the request as `pending`, with the requester's `id`.
+2. The approval is a `POST` from the page, never a link. Its function has no `@mcp-expose`, and no tool can change
+   the status, the approver or the approved content.
+3. The server requires an allowed `role` and `via === 'browser'`, and, when two people are needed, an `id` other
+   than the requester's.
+4. An edit returns the request to `pending`, and the code that acts reads the stored approval again.
+5. The page shows stored text with `textContent`, so text an AI saved cannot run and approve itself.
+
+This refuses the owner's AI on `fetch_page`, `vibe fetch` and tools. It does not stop an AI that controls the
+approver's browser, or one that can change the vibe's code or data.
+
+**On a preview, step 3 does not keep the owner's AI out:** a test link (`vibe test-link`, `test_link`) gives it
+`role: 'owner', via: 'browser'`, so `browser` proves nothing about a person there. A preview uses the vibe's real
+secrets, so an approval pressed there can act on real services.
+
+## Scheduled jobs
+
+A scheduled job runs one tool of a **published** vibe on a timer (Pro or Pro+): MCP `set_schedule`, or
+`vibe schedule add <tool> "every 1h"` (CLI 0.16.0 or later).
+
+- **When:** `every 15m`, `every 30m`, `every 1h`, `every 2h`, `every 3h`, `every 6h` or `every 12h`, or `at HH:MM`,
+  optionally with days (`at 07:30 mon,wed,fri`), in a time zone such as `America/Los_Angeles`. A job starts at most once in 15 minutes.
+- **Every run is real,** one started by hand to test it (`run_schedule`, `vibe schedule run <id>`) too: it uses production,
+  live data and monthly calls. Nobody is signed in: `env.VIBE_CALLER.get()` answers `null`.
+- **Arguments are the same for every run and stored readable.** Put no secrets in them: read those from `env.VIBE_SECRETS`.
+- **Runs a month:** Pro includes 750 scheduled runs a month and Pro+ 3,000, for all scheduled jobs together; runs by hand
+  and failed runs count. `every 1h` needs about 744. Runs reset on the 1st of the month (UTC). When they are used up,
+  scheduled jobs stop until then or until an upgrade; each overdue one then runs once.
+- **Monthly calls:** once they are used up, runs are skipped until they reset. A job skipped before an upgrade still
+  waits for that date, unless it is run by hand or given a new time.
+- **Email the owner:** With `notifyOwner: true` (`--notify`), a tool that returns `{ ownerMessage: 'text' }` can email the
+  owner up to 500 characters, without links. The run history shows whether it was sent. Leave `ownerMessage` out when there
+  is nothing to say.
+- **A run has 120 seconds** and is not repeated if it fails, so let the next one pick up what is left. Five failures in
+  a row pause the job, and the platform then tries to email the owner.
+- **Run history:** up to 20 runs, for up to 30 days. `list_schedules` with `slug` and `id`, or `vibe schedule history <id>`,
+  shows the last 5, or more with `limit` (`--limit`), with up to 4,000 characters of each output. When a tool returns
+  private data, `saveOutput: false` (`--no-output`) keeps output from being saved; messages and errors stay.
 
 ## Endpoints for machines (webhooks, cron)
 

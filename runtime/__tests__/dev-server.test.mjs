@@ -147,7 +147,8 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
     '    --data|--data-binary|-d) data="$2"; shift 2 ;;',
     '    -w) writeout="$2"; shift 2 ;;',
     '    -o) outfile="$2"; shift 2 ;;',
-    '    -H|-K) shift 2 ;;',
+    '    -K) [ "$2" = - ] && [[ "$(cat)" == *synthetic-person* ]] && printf "person\\n" >> "$VIBE_TEST_LOG"; shift 2 ;;',
+    '    -H) shift 2 ;;',
     '    -s|-f) shift ;;',
     '    http*) url="$1"; shift ;;',
     '    *) shift ;;',
@@ -240,6 +241,17 @@ function runCli(command, args = [], scenario = 'normal', detailResponse = {
     '  else',
     '    printf \'%s\\n\' \'{"success":true,"token":"conn-tok","jti":"new-jti","expiresAt":"2026-12-26T00:00:00.000Z","url":"https://minted--demo.vibe-coded.app/mcp"}\'',
     '  fi',
+    'elif [[ "$method" = POST && "$url" == *"/test-link" ]]; then',
+    '  case "$VIBE_TEST_SCENARIO" in',
+    '    linkold) emit \'{"success":false,"error":"Invalid API path"}\' 404 ;;',
+    '    linkmissing) emit \'{"success":false,"error":"Vibe not found"}\' 404 ;;',
+    '    linkunbuilt) emit \'{"success":false,"error":"tester/demo has no preview build. Build one with vibe preview or push_source.","code":"no_preview_build"}\' 409 ;;',
+    '    linkoff) emit \'{"success":false,"error":"Test links are not available on this platform. Test the preview as its owner: vibe call and vibe fetch, or call_tool and fetch_page.","code":"test_links_off"}\' 503 ;;',
+    '    linkspent) emit \'{"success":false,"error":"Rate limit reached: 200 preview test links per day for this account. It resets at 00:00 UTC, in 5 hours."}\' 429 ;;',
+    '    linkasold) emit \'{"success":true,"url":"https://p--tester--demo.vibe-coded.app/x"}\' 200 ;;',
+    '    *) if [[ "$payload" == *session* ]]; then emit "$(jq -c \'{success:true,token:"synthetic-person",as}\' <<<"$payload")" 200; elif [[ "$payload" == *maria* ]]; then emit "$(jq -c \'{success:true,url:"https://p--tester--demo.vibe-coded.app/as",as}\' <<<"$payload")" 200; else',
+    '    emit \'{"success":true,"url":"https://p--tester--demo.vibe-coded.app/.well-known/vibe-coded/test-link?code=synthetic","expiresAt":"2027-01-01T00:00:00.000Z"}\' 200; fi ;;',
+    '  esac',
     'elif [[ "$method" = GET && "$url" == *"/mcp-tokens" ]]; then',
     '  emit \'{"success":true,"url":"https://alice--demo.vibe-coded.app/mcp"}\' 200',
     'elif [[ "$method" = DELETE && "$url" == *"/mcp-tokens/"* ]]; then',
@@ -1577,6 +1589,74 @@ test('vibe call targets the preview host by default and with --preview; tool err
   assert.match(unknown.stderr, /Tool not found/);
 });
 
+test('vibe test-link prints the link alone on stdout and what it does on stderr', () => {
+  const result = runCli('test-link', ['/settings?tab=2']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'https://p--tester--demo.vibe-coded.app/.well-known/vibe-coded/test-link?code=synthetic\n');
+  assert.match(result.calls, /POST\thttps:\/\/stub\.invalid\/api\/v1\/vibes\/tester\/demo\/test-link\t\{"path":"\/settings\?tab=2"\}/);
+  assert.match(result.stderr, /within 5 minutes.*works once.*one hour/s);
+  assert.match(runCli('test-link').calls, /\{"path":"\/"\}/);
+  for (const args of [['--production'], ['/a', '/b']]) {
+    const refused = runCli('test-link', args);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Usage: vibe test-link \[path\]/);
+    assert.equal(refused.calls, '');
+  }
+});
+
+test('--as and --role run call, fetch and test-link as a made-up person on the preview', () => {
+  const as = ['--as', 'maria', '--role', 'viewer'];
+  const mint = /POST\thttps:\/\/stub\.invalid\/api\/v1\/vibes\/tester\/demo\/test-link\t\{"session":true,"as":\{"name":"maria","role":"viewer"\}\}/;
+  for (const [command, args] of [['call', ['list_notes']], ['fetch', ['/page']]]) {
+    const result = runCli(command, [...args, ...as]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.calls, mint);
+    assert.match(result.calls, /person\n(POST|GET)\thttps:\/\/p--tester--demo\.vibe-coded\.app\//);
+    assert.match(result.stderr, /\(preview, as maria\)/);
+    // The account API takes the login token alone, before the vibe's request and after a refusal.
+    assert.match(result.calls, /GET\thttps:\/\/stub\.invalid\/api\/v1\/vibes\/tester\/demo\t/);
+    assert.doesNotMatch(result.calls, /person\n\w+\thttps:\/\/stub\.invalid/);
+    assert.doesNotMatch(runCli(command, args).calls, /person|test-link/);
+    const production = runCli(command, [...args, '--production', ...as]);
+    assert.equal(production.status, 1);
+    assert.match(production.stderr, /works on the preview only/);
+    assert.doesNotMatch(production.calls, /test-link|vibe-coded\.app/);
+    assert.match(runCli(command, [...args, '--role', 'viewer']).stderr, /--role goes with a made-up person/);
+    assert.match(runCli(command, [...args, '--as']).stderr, /--as needs a value/);
+  }
+  const unbuilt = runCli('call', ['unbuilt_rpc', ...as]);
+  assert.match(unbuilt.calls, /person\nPOST[^\n]*\/mcp\t[^\n]*\nGET\thttps:\/\/stub\.invalid/);
+  assert.doesNotMatch(unbuilt.calls, /person\n\w+\thttps:\/\/stub\.invalid/);
+  const absolute = runCli('fetch', ['https://tester--demo.vibe-coded.app/page', ...as]);
+  assert.equal(absolute.status, 1);
+  assert.match(absolute.stderr, /works on the preview only/);
+  const link = runCli('test-link', ['--as', 'maria']);
+  assert.equal(link.stdout, 'https://p--tester--demo.vibe-coded.app/as\n', link.stderr);
+  assert.match(link.calls, /\{"path":"\/","as":\{"name":"maria"\}\}/);
+  for (const [command, args] of [['test-link', []], ['call', ['list_notes']]]) {
+    const old = runCli(command, [...args, '--as', 'maria'], 'linkasold');
+    assert.equal(old.status, 1);
+    assert.match(old.stderr, /did not confirm the test person\. Drop --as and --role/);
+    assert.equal(old.stdout, '');
+  }
+});
+
+test('vibe test-link tells an older platform, a missing vibe, a missing preview build, a switched-off platform and a spent daily limit apart', () => {
+  for (const [scenario, message] of [
+    ['linkold', /does not support test links\. .*vibe call and vibe fetch/],
+    ['linkmissing', /vibe tester\/demo not found or not yours/],
+    ['linkunbuilt', /has no preview build\. Build one with vibe preview or push_source\.\n$/],
+    ['linkoff', /not available on this platform\. Test the preview as its owner/],
+    ['linkspent', /\nRate limit reached: 200 preview test links per day for this account\. It resets at 00:00 UTC, in 5 hours\.\n$/],
+    ['netdown', /Error: /],
+  ]) {
+    const result = runCli('test-link', [], scenario);
+    assert.equal(result.status, 1, scenario);
+    assert.match(result.stderr, message, scenario);
+    assert.equal(result.stdout, '', scenario);
+  }
+});
+
 test('vibe preview prints the preview build MCP tool count', () => {
   const result = runPreview([], 'withworker');
 
@@ -1987,7 +2067,7 @@ test('needsViteBuild spots Vite apps that vibe dev cannot render', () => {
 });
 
 test('every CLI command accepts -h/--help without credentials or side effects', () => {
-  for (const command of ['login', 'logout', 'init', 'templates', 'dev', 'preview', 'publish', 'status', 'urls', 'fetch', 'call', 'connect', 'logs', 'settings', 'access', 'secrets', 'r2', 'delete']) {
+  for (const command of ['login', 'logout', 'init', 'templates', 'dev', 'preview', 'publish', 'status', 'urls', 'fetch', 'call', 'connect', 'logs', 'settings', 'access', 'secrets', 'r2', 'schedule', 'delete']) {
     const result = runCli(command, ['--help']);
     assert.equal(result.status, 0, `${command}: ${result.stderr}`);
     assert.match(result.stdout, /^Usage: vibe /);
@@ -2374,20 +2454,24 @@ test('vibe dev answers VIBE_CALLER.get as the owner, as a made-up person with --
   if (!existsSync(resolve(RUNTIME_DIR, '../../../src/package.json'))) { t.skip('native runtime dependency lives in the platform repo'); return; }
   const { root, runtimeDir, project, modules } = setupDevRuntime();
   useRealMiniflare(modules);
-  writeFileSync(join(project, 'worker.js'), `export default { async fetch(request, env) {
-    return Response.json([await env.VIBE_CALLER.get(), await env.VIBE_CALLER.get('someone else')]);
-  } };`);
+  writeFileSync(join(project, 'worker.js'), `/** @mcp-expose */
+  async function who(env) { return [await env.VIBE_CALLER.get(), await env.VIBE_CALLER.get('someone else')]; }
+  export default { async fetch(request, env) { return Response.json(await who(env)); } };`);
   const caller = async args => {
     const server = await startDevServer(t, root, runtimeDir, project, { VIBE_DEV_PLAN: 'free' }, ['--generation', 'props', ...args]);
-    if (!server) return null;
-    const [first, second] = await (await fetch(server.base + '/api/who')).json();
+    if (!server) return undefined;
+    const [first, second] = await (await fetch(server.base + '/api/who', { headers: { 'x-mcp-call': 'true' } })).json();
+    const tool = await (await fetch(server.base + '/mcp', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'who' } }) })).json();
     await server.stop();
     assert.deepEqual(second, first);
+    assert.equal(first?.via, first ? 'browser' : undefined);
+    assert.deepEqual(JSON.parse(tool.result.content[0].text)[0], first && { ...first, via: 'mcp' });
     return first;
   };
   const owner = await caller([]);
-  if (!owner) return;
-  assert.deepEqual({ ...owner, id: null }, { id: null, role: 'owner' });
+  if (owner === undefined) return;
+  assert.ok(owner);
+  assert.deepEqual({ ...owner, id: null }, { id: null, role: 'owner', via: 'browser' });
   const [maria, again, sam, named] = [await caller(['--as', 'maria']), await caller(['--as', 'maria']), await caller(['--as', 'sam']), await caller(['--as', 'owner'])];
   assert.deepEqual(again, maria);
   for (const person of [maria, sam, named]) assert.equal(person.role, null);
@@ -2395,6 +2479,84 @@ test('vibe dev answers VIBE_CALLER.get as the owner, as a made-up person with --
   for (const id of ids) assert.match(id, /^p_[A-Za-z0-9_-]{22}$/);
   assert.equal(new Set(ids).size, 4);
   assert.equal(await caller(['--as', 'anonymous']), null);
+});
+
+test('vibe dev --role gives the --as person a role: a viewer cannot write or read secrets, a writer and an admin can', async (t) => {
+  if (!existsSync(resolve(RUNTIME_DIR, '../../../src/package.json'))) { t.skip('native runtime dependency lives in the platform repo'); return; }
+  const { root, runtimeDir, project, modules } = setupDevRuntime();
+  useRealMiniflare(modules);
+  writeFileSync(join(project, 'worker.js'), `/** @mcp-expose */
+  async function save(env) { await env.VIBE_STORAGE.put('k', 'v'); return { saved: true }; }
+  const CALLS = {
+    save, who: env => env.VIBE_CALLER.get(),
+    mode: (env, ctx) => ctx.props.mode,
+    kvPut: env => env.VIBE_STORAGE.put('k', 'v').then(() => 'done'),
+    kvGet: env => env.VIBE_STORAGE.get('k'),
+    kvDelete: env => env.VIBE_STORAGE.delete('k').then(() => 'done'),
+    filePut: env => env.VIBE_R2.put('f.txt', 'v').then(() => 'done'),
+    fileDelete: env => env.VIBE_R2.delete('f.txt').then(() => 'done'),
+    fileList: env => env.VIBE_R2.list().then(({ objects }) => objects.length),
+    sqlWrite: env => env.VIBE_D1.prepare("INSERT INTO notes (text) VALUES ('v')").run().then(() => 'done'),
+    sqlBatch: env => env.VIBE_D1.batch([env.VIBE_D1.prepare("DELETE FROM notes")]).then(() => 'done'),
+    sqlSession: env => env.VIBE_D1.withSession().prepare("DELETE FROM notes").run().then(() => 'done'),
+    sqlRead: env => env.VIBE_D1.prepare('SELECT COUNT(*) AS n FROM notes').first('n'),
+    secret: env => env.VIBE_SECRETS.get('LOCAL_SECRET'),
+  };
+  export default { async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const call = () => CALLS[url.pathname.split('/').pop()](env, ctx);
+    if (!url.searchParams.has('caught')) return Response.json({ value: await call() });
+    try { return Response.json({ value: await call() }); }
+    catch (error) { return Response.json({ success: false, error: error.message }, { status: 500 }); }
+  } };`);
+  writeFileSync(join(project, '.dev.vars'), 'LOCAL_SECRET=local-value');
+  mkdirSync(join(project, 'migrations'), { recursive: true });
+  writeFileSync(join(project, 'migrations/0001_create_notes.sql'), 'CREATE TABLE notes (text TEXT)');
+  const writes = ['kvPut', 'filePut', 'sqlWrite', 'sqlBatch', 'sqlSession', 'fileDelete', 'kvDelete'];
+  const denied = { status: 403, body: { success: false, error: 'You have view-only access to this vibe — ask the owner for writer access to make changes.' } };
+  const ids = new Set();
+  for (const role of ['writer', 'admin', 'viewer']) {
+    const server = await startDevServer(t, root, runtimeDir, project, { VIBE_DEV_PLAN: 'pro' }, ['--role', role, '--as', 'maria']);
+    if (!server) return;
+    const call = async (name, prefix = '/api') => { const r = await fetch(`${server.base}${prefix}/${name}`, { headers: { 'x-vibe-access-mode': 'write' } }); return { status: r.status, body: await r.json() }; };
+    const { id, ...caller } = (await call('who')).body.value;
+    ids.add(id);
+    assert.deepEqual(caller, { role, via: 'browser' });
+    const viewer = role === 'viewer';
+    assert.equal((await call('mode')).body.value, viewer ? 'read' : 'write');
+    for (const name of writes) for (const sent of [name, `${name}?caught`]) assert.deepEqual(await call(sent), viewer ? denied : { status: 200, body: { value: 'done' } }, `${role} ${sent}`);
+    for (const spelling of ['/%61pi', '//api']) assert.equal((await call('kvPut?caught', spelling)).status, viewer ? 403 : 200, spelling);
+    const tool = await (await fetch(`${server.base}/mcp`, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'save' } }) })).json();
+    assert.deepEqual(tool.result, viewer ? { content: [{ type: 'text', text: denied.body.error }], isError: true } : { content: [{ type: 'text', text: '{"value":{"saved":true}}' }] });
+    // A page path keeps the worker's own answer, as hosted.
+    assert.equal((await call('kvPut?caught', '/page')).status, viewer ? 500 : 200);
+    const secret = await call('secret');
+    if (viewer) { assert.equal(secret.status, 403); assert.equal(secret.body.code, 'SECRET_READ_ONLY'); }
+    else {
+      assert.equal(secret.body.value, 'local-value');
+      for (const name of ['kvPut', 'filePut', 'sqlWrite']) await call(name);
+    }
+    // What the writers saved is there for the viewer to read, and still there after the viewer's attempts.
+    assert.deepEqual([(await call('kvGet')).body.value, (await call('fileList')).body.value, (await call('sqlRead')).body.value], ['v', 1, 1]);
+    await server.stop();
+  }
+  assert.equal(ids.size, 1);
+});
+
+test('vibe dev --role takes admin, writer or viewer, for a made-up person', () => {
+  for (const args of [['--as', 'maria', '--role'], ['--as', 'maria', '--role', 'owner'], ['--as', 'maria', '--role', 'uninvited'], ['--as', 'maria', '--role', 'toString'], ['--role', 'viewer'], ['--as', 'anonymous', '--role', 'viewer']]) {
+    const run = spawnSync(process.execPath, [join(RUNTIME_DIR, 'dev-server.mjs'), ...args], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 1, args.join(' '));
+    assert.match(run.stderr, /--role takes admin, writer or viewer, with a made-up person: vibe dev --as maria --role viewer/);
+  }
+});
+
+test('vibe dev refuses an option or word it does not know', () => {
+  for (const args of [['--rolee', 'viewer'], ['--as', 'maria', '--test-person'], ['seeds', 'x.sql'], ['']]) {
+    const run = spawnSync(process.execPath, [join(RUNTIME_DIR, 'dev-server.mjs'), '--generation', 'props', ...args], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 1, args.join(' '));
+    assert.match(run.stderr, /vibe dev does not know .*Run: vibe help dev/);
+  }
 });
 
 test('vibe dev --as needs a name', () => {

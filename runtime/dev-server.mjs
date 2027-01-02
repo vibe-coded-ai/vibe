@@ -84,7 +84,7 @@ async function loadDeps() {
 const GENERATIONS = Object.assign(Object.create(null), { current: 'props', props: 'props' });
 
 function parseArgs(argv) {
-  const opts = { port: 8787, reset: false, seed: null, generation: 'props', as: null };
+  const opts = { port: 8787, reset: false, seed: null, generation: 'props', as: null, role: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--port') opts.port = parseInt(argv[++i], 10);
@@ -96,6 +96,7 @@ function parseArgs(argv) {
         process.exit(1);
       }
     }
+    else if (a === '--role') opts.role = argv[++i] ?? '';
     else if (a === '--generation') opts.generation = GENERATIONS[argv[++i]];
     else if (a === 'seed') {
       opts.seed = argv[++i];
@@ -103,7 +104,14 @@ function parseArgs(argv) {
         console.error('Error: `vibe dev seed` requires a .sql file path.');
         process.exit(1);
       }
+    } else {
+      console.error(`Error: vibe dev does not know ${a}. Run: vibe help dev`);
+      process.exit(1);
     }
+  }
+  if (opts.role !== null && (!['admin', 'writer', 'viewer'].includes(opts.role) || !opts.as || opts.as === 'anonymous')) {
+    console.error('Error: --role takes admin, writer or viewer, with a made-up person: vibe dev --as maria --role viewer');
+    process.exit(1);
   }
   if (!opts.generation) throw new Error('--generation must be current (props)');
   if (!Number.isInteger(opts.port) || opts.port < 1 || opts.port > 65535) {
@@ -437,7 +445,12 @@ async function handleMcp(body, tools, callTool) {
     const args = params.arguments === undefined ? {} : params.arguments;
     const refusal = validateToolArguments(args, tool.inputSchema);
     if (refusal) return { jsonrpc: '2.0', id, error: { code: -32602, message: refusal } };
-    const result = await callTool(toolName, args);
+    const { ok, result } = await callTool(toolName, args);
+    // A refused or failed call is a tool error, as hosted.
+    if (!ok) {
+      const text = typeof result?.error === 'string' ? result.error : JSON.stringify(result);
+      return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true } };
+    }
     return { jsonrpc: '2.0', id, result: {
       content: [{ type: 'text', text: JSON.stringify(result) }],
     } };
@@ -709,6 +722,7 @@ async function main() {
   const manifest = loadManifest();
   manifest.generation = opts.generation;
   manifest.as = opts.as;
+  manifest.role = opts.role;
   // Local props dispatch cannot infer entitlement from an unavailable plan.
   if (opts.seed && PLAN === 'free') {
     console.error('Error: no local SQL database to seed: your plan is Free, and a Free vibe has no SQL storage once deployed. SQL requires Pro ($9/mo) or Pro+ ($20/mo): vibe-coded.ai/pricing. Tell your agent: "use key-value storage".');
@@ -830,7 +844,7 @@ async function main() {
         const rpc = await handleMcp(body, tools, async (name, args) => {
           const r = await dispatch('POST', `http://127.0.0.1:${opts.port}/api/${name}`,
             { 'content-type': 'application/json' }, Buffer.from(JSON.stringify(args)), { 'x-mcp-call': 'true' });
-          return r.json();
+          return { ok: r.ok, result: await r.json() };
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(rpc));
@@ -961,7 +975,7 @@ function printBanner(manifest, port, tools) {
   console.log(`  Local:   http://127.0.0.1:${port}`);
   console.log(`  API:     http://127.0.0.1:${port}/api/<function>`);
   console.log(`  MCP:     http://127.0.0.1:${port}/mcp  (${tools.length} tool${tools.length === 1 ? '' : 's'})`);
-  console.log(`  Caller:  ${manifest.as === 'anonymous' ? 'no one signed in' : manifest.as ? `${manifest.as}, a made-up person with no role` : 'a made-up owner'} (VIBE_CALLER; --as <name> or --as anonymous changes it)`);
+  console.log(`  Caller:  ${manifest.as === 'anonymous' ? 'no one signed in' : manifest.as ? `${manifest.as}, a made-up person with ${manifest.role ? `the role ${manifest.role}` : 'no role'}${manifest.role === 'viewer' ? ', read-only' : ''}` : 'a made-up owner'} (VIBE_CALLER; --as <name> [--role admin|writer|viewer] or --as anonymous changes it)`);
   console.log(`  Runtime: current`);
   console.log(`  State:   .vibe-coded/dev/  (${PLAN === 'free' ? 'key-value' : 'SQL, key-value and files'}, persisted)`);
   const planLines = PLAN_LINES[PLAN];

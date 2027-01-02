@@ -1,7 +1,7 @@
 import { withLocalOutbound } from './local-outbound.mjs';
 import { VibeStorage, callerId, callerSource, secretSource, VibeStorageDO, VibeKvDO, AccountBudgetDO, chargeStorage, getPlan, getPlanLimit,
-  planHasFeature, jsonResponse, D1_STORAGE_FULL,
-  classifyD1, assertD1SingleStatement, d1DdlNoop, D1_ENTITLEMENT_REQUIRED, WRITE_ACCESS_DENIED,
+  planHasFeature, jsonResponse, isApiRoutePath, translateWriteDenial, D1_STORAGE_FULL,
+  classifyD1, assertD1SingleStatement, d1DdlNoop, D1_ENTITLEMENT_REQUIRED, WRITE_ACCESS_DENIED, VIEW_ONLY_ACCESS_MESSAGE,
   MIGRATIONS_TABLE, namesMigrationsTable, D1_MIGRATIONS_RESERVED, D1_MIGRATIONS_OWN_SCHEMA,
   d1Tokens, keywordAt, skipEmptyStatements, planChangesSchema,
   sqlErrorMessageForAuthor } from './dev-storage.js';
@@ -159,11 +159,11 @@ class LocalVibeStorage extends VibeStorage {
     const secrets = this.env.LOCAL_SECRETS ?? {};
     return Object.hasOwn(secrets, name) ? secrets[name] : null;
   }
-  // No account is read here: the caller is a made-up owner, or whoever `vibe dev --as` names, who holds no role.
-  async [callerSource]({ vibeId }) {
-    const { as } = this.env.LOCAL_CONFIG;
+  // No account is read here: the caller is a made-up owner, or whoever `vibe dev --as` names, with the role `--role` names or none.
+  async [callerSource]({ vibeId, via }) {
+    const { as, role } = this.env.LOCAL_CONFIG;
     if (as === 'anonymous') return null;
-    return { id: await callerId(vibeId, as ? `as:${as}` : 'owner'), role: as ? null : 'owner' };
+    return { id: await callerId(vibeId, as ? `as:${as}` : 'owner'), role: as ? role : 'owner', via };
   }
 }
 
@@ -173,19 +173,23 @@ export function withLocalStorage(adapter) { return {
     if (!getPlan(config.plan)) throw new Error('Local props storage requires a known account plan; sign in and retry vibe dev');
     await initializeRegistry(env, config);
     const props = { invocationId: crypto.randomUUID(), openedAt: Date.now(), ownerUserId: 1,
-      vibeId: Number(config.vibeId), env: 'preview', mode: 'write', plan: config.plan,
-      generation: 'props', unitCeiling: config.plan === 'free' ? 500 : 10_000 };
+      vibeId: Number(config.vibeId), env: 'preview', mode: config.role === 'viewer' ? 'read' : 'write', plan: config.plan,
+      generation: 'props', unitCeiling: config.plan === 'free' ? 500 : 10_000,
+      // Only vibe dev's own /mcp sets the header: a client's is dropped before the request gets here.
+      via: request.headers.get('x-mcp-call') === 'true' ? 'mcp' : 'browser' };
     const storage = new LocalVibeStorage({ props, waitUntil: task => ctx.waitUntil(task) }, env);
     const headers = new Headers(request.headers);
     for (const name of ['x-vibe-access-mode', 'x-vibe-access-token', 'x-vibe-storage-units', 'x-vibe-subrequests']) headers.delete(name);
     const authorEnv = { VIBE_ID: config.vibeId, VIBE_SLUG: config.vibeSlug, USER_SLUG: config.userSlug, VIBE_ENV: 'preview' };
+    let response;
     try {
-      return await withLocalOutbound(props, () => adapter.fetch(new Request(request, { headers }), authorEnv, {
+      response = await withLocalOutbound(props, () => adapter.fetch(new Request(request, { headers }), authorEnv, {
         props: { STORAGE: storage, mode: props.mode }, waitUntil: task => ctx.waitUntil(task),
         passThroughOnException: () => ctx.passThroughOnException(),
       }));
     } catch (error) {
-      return jsonResponse({ success: false, error: error.message }, 500);
+      response = jsonResponse({ success: false, error: error.message }, 500);
     }
+    return isApiRoutePath(new URL(request.url).pathname) ? translateWriteDenial(response, VIEW_ONLY_ACCESS_MESSAGE) : response;
   },
 }; }

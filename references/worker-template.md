@@ -69,6 +69,7 @@ export default {
   and an argument with no `@param` line with `Unknown argument: 'x'`, unless one of the tool's
   parameter lines cannot be read. A direct
   HTTP request to `/api/<name>` reaches the worker unchecked, so check inputs in the tool.
+- `@param {string} lines[].item` describes a field of the `object[]` parameter `lines`; the platform does not check it.
 - Most other requests that match no static file reach the worker too, so routes like
   `GET /api/items` work (not `/mcp`, `/files/`, its source files or root files such as `package.json`).
 - All records are one shared set: anyone who can read the vibe can read whatever its tools and
